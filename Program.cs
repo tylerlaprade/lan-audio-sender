@@ -1,0 +1,997 @@
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
+
+namespace LanAudioTest
+{
+    internal static class Program
+    {
+        private const int DefaultPort = 8787;
+
+        public static async Task Main(string[] args)
+        {
+            int port = ReadIntArgument(args, "--port", DefaultPort, 1024, 65535);
+            int captureBufferMs = ReadIntArgument(args, "--capture-buffer-ms", 20, 5, 100);
+
+            using var devices = new MMDeviceEnumerator();
+            using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var hub = new AudioHub();
+            var telemetry = new TelemetryStore();
+            using var sender = new AudioSender(output, hub, captureBufferMs);
+
+            sender.Start();
+
+            var host = Host.CreateDefaultBuilder(args)
+                .ConfigureWebHostDefaults(web =>
+                {
+                    web.UseKestrel(options => options.ListenAnyIP(port));
+                    web.ConfigureServices(services => services.AddSingleton(hub));
+                    web.Configure(app =>
+                    {
+                        app.UseWebSockets(new WebSocketOptions
+                        {
+                            KeepAliveInterval = TimeSpan.FromSeconds(10),
+                            ReceiveBufferSize = 4096
+                        });
+
+                        app.Use(async (context, next) =>
+                        {
+                            if (context.Request.Path == "/ws")
+                            {
+                                if (!context.WebSockets.IsWebSocketRequest)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    return;
+                                }
+
+                                using var socket = await context.WebSockets.AcceptWebSocketAsync();
+                                await hub.RunClientAsync(socket, context.RequestAborted);
+                                return;
+                            }
+
+                            if (context.Request.Path == "/clock")
+                            {
+                                context.Response.ContentType = "text/plain";
+                                context.Response.Headers["Cache-Control"] = "no-store";
+                                await context.Response.WriteAsync(
+                                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+                                return;
+                            }
+
+                            if (context.Request.Path == "/tone/start" &&
+                                HttpMethods.IsPost(context.Request.Method))
+                            {
+                                TestTone.Start();
+                                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                                return;
+                            }
+
+                            if (context.Request.Path == "/tone/stop" &&
+                                HttpMethods.IsPost(context.Request.Method))
+                            {
+                                TestTone.Stop();
+                                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                                return;
+                            }
+
+                            if (context.Request.Path == "/telemetry" &&
+                                HttpMethods.IsPost(context.Request.Method))
+                            {
+                                if (context.Request.ContentLength > 16_384)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                                    return;
+                                }
+
+                                try
+                                {
+                                    var report = await JsonSerializer.DeserializeAsync<TelemetryReport>(
+                                        context.Request.Body,
+                                        TelemetryStore.JsonOptions,
+                                        context.RequestAborted);
+                                    if (report == null)
+                                    {
+                                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                        return;
+                                    }
+
+                                    telemetry.Update(
+                                        report,
+                                        context.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+                                    context.Response.StatusCode = StatusCodes.Status204NoContent;
+                                }
+                                catch (JsonException)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                }
+                                return;
+                            }
+
+                            if (context.Request.Path == "/status")
+                            {
+                                context.Response.ContentType = "application/json";
+                                context.Response.Headers["Cache-Control"] = "no-store";
+                                await context.Response.WriteAsync(JsonSerializer.Serialize(
+                                    new
+                                    {
+                                        clients = hub.ClientCount,
+                                        packets = sender.PacketsPublished,
+                                        frames = sender.FramesPublished,
+                                        captureFrames = sender.CaptureFramesReceived,
+                                        captureFramesConsumed = sender.CaptureFramesConsumed,
+                                        gapFilledFrames = sender.GapFilledFrames,
+                                        senderUnderflows = sender.SenderUnderflows,
+                                        captureQueueMs = sender.CaptureQueueMs,
+                                        targetCaptureQueueMs = sender.TargetCaptureQueueMs,
+                                        captureDroppedFrames = sender.CaptureDroppedFrames,
+                                        telemetry = telemetry.Latest
+                                    },
+                                    TelemetryStore.JsonOptions));
+                                return;
+                            }
+
+                            if (context.Request.Path == "/telemetry/history" &&
+                                HttpMethods.IsGet(context.Request.Method))
+                            {
+                                context.Response.ContentType = "application/json";
+                                context.Response.Headers["Cache-Control"] = "no-store";
+                                await context.Response.WriteAsync(
+                                    JsonSerializer.Serialize(
+                                        telemetry.History,
+                                        TelemetryStore.JsonOptions));
+                                return;
+                            }
+
+                            await next();
+                        });
+
+                        app.UseDefaultFiles();
+                        app.UseStaticFiles();
+                    });
+                })
+                .Build();
+
+            Console.WriteLine();
+            Console.WriteLine("LAN Audio Viability Test");
+            Console.WriteLine("------------------------");
+            Console.WriteLine($"Capturing: {output.FriendlyName}");
+            Console.WriteLine($"Format:    48,000 Hz stereo PCM");
+            Console.WriteLine($"Capture:   {captureBufferMs} ms requested WASAPI buffer");
+            Console.WriteLine();
+            Console.WriteLine("Open one of these URLs on the MacBook:");
+            foreach (IPAddress address in GetLanAddresses())
+            {
+                Console.WriteLine($"  http://{address}:{port}");
+            }
+            Console.WriteLine();
+            Console.WriteLine("Keep this window open. Press Ctrl+C to stop.");
+
+            try
+            {
+                await host.RunAsync();
+            }
+            finally
+            {
+                sender.Stop();
+            }
+        }
+
+        private static int ReadIntArgument(
+            IReadOnlyList<string> args,
+            string name,
+            int defaultValue,
+            int minimum,
+            int maximum)
+        {
+            for (int i = 0; i < args.Count - 1; i++)
+            {
+                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(args[i + 1], out int parsed))
+                {
+                    return Math.Max(minimum, Math.Min(maximum, parsed));
+                }
+            }
+
+            return defaultValue;
+        }
+
+        private static IEnumerable<IPAddress> GetLanAddresses()
+        {
+            var addresses = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter =>
+                    adapter.OperationalStatus == OperationalStatus.Up &&
+                    adapter.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+                .Select(entry => entry.Address)
+                .Where(address =>
+                    address.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(address) &&
+                    !address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                .Distinct()
+                .ToArray();
+
+            return addresses.Length == 0
+                ? new[] { IPAddress.Loopback }
+                : addresses;
+        }
+    }
+
+    internal sealed class LowLatencyLoopbackCapture : WasapiCapture
+    {
+        public LowLatencyLoopbackCapture(MMDevice device, int bufferMilliseconds)
+            : base(device, true, bufferMilliseconds)
+        {
+        }
+
+        protected override AudioClientStreamFlags GetAudioClientStreamFlags()
+        {
+            return AudioClientStreamFlags.Loopback | base.GetAudioClientStreamFlags();
+        }
+    }
+
+    internal sealed class TelemetryReport
+    {
+        public long ClientTimeUnixMs { get; set; }
+        public double SafetyBufferMs { get; set; }
+        public double EstimatedLatencyMs { get; set; }
+        public double QueuedAudioMs { get; set; }
+        public long CrackleEvents { get; set; }
+        public long NetworkLosses { get; set; }
+        public double BrowserOverheadMs { get; set; }
+        public long PacketsReceived { get; set; }
+        public double TestDurationSeconds { get; set; }
+        public string Status { get; set; } = "";
+        public bool TonePlaying { get; set; }
+        public long ServerReceivedUnixMs { get; set; }
+        public string RemoteAddress { get; set; } = "";
+    }
+
+    internal sealed class TelemetryStore
+    {
+        private readonly object gate = new object();
+        private readonly Queue<TelemetryReport> history =
+            new Queue<TelemetryReport>();
+        private TelemetryReport? latest;
+        private long lastLogUnixMs;
+
+        public static JsonSerializerOptions JsonOptions { get; } =
+            new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+            };
+
+        public TelemetryReport? Latest
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return latest;
+                }
+            }
+        }
+
+        public TelemetryReport[] History
+        {
+            get
+            {
+                lock (gate)
+                {
+                    return history.ToArray();
+                }
+            }
+        }
+
+        public void Update(TelemetryReport report, string remoteAddress)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            report.ServerReceivedUnixMs = now;
+            report.RemoteAddress = remoteAddress;
+
+            bool shouldLog;
+            lock (gate)
+            {
+                latest = report;
+                history.Enqueue(report);
+                while (history.Count > 3_600)
+                {
+                    history.Dequeue();
+                }
+
+                shouldLog = now - lastLogUnixMs >= 2_000;
+                if (shouldLog)
+                {
+                    lastLogUnixMs = now;
+                }
+            }
+
+            if (shouldLog)
+            {
+                Console.WriteLine(
+                    $"Telemetry {remoteAddress}: " +
+                    $"{report.EstimatedLatencyMs:F0} ms delay, " +
+                    $"{report.SafetyBufferMs:F0} ms safety, " +
+                    $"{report.CrackleEvents} crackles, " +
+                    $"{report.NetworkLosses} losses, " +
+                    $"{report.QueuedAudioMs:F1} ms queued, " +
+                    $"{report.BrowserOverheadMs:F1} ms browser, " +
+                    $"{report.PacketsReceived} packets, " +
+                    $"{report.TestDurationSeconds:F0}s tested, " +
+                    $"tone={report.TonePlaying}, status={report.Status}");
+            }
+        }
+    }
+
+    internal sealed class AudioSender : IDisposable
+    {
+        private const int SampleRate = 48000;
+        private const int Channels = 2;
+        private const int PacketFrames = 240; // 5 ms
+        private const int PacketMilliseconds = PacketFrames * 1000 / SampleRate;
+        private const int HeaderBytes = 24;
+        private const uint Magic = 0x3154414C; // "LAT1" in little endian
+        private const int ScheduleResetMilliseconds = 100;
+
+        private readonly LowLatencyLoopbackCapture capture;
+        private readonly AudioHub hub;
+        private readonly AudioEndpointVolume endpointVolume;
+        private readonly StereoPcmBuffer captureBuffer =
+            new StereoPcmBuffer(SampleRate / 2, Channels);
+        private readonly ManualResetEventSlim packetizerStop =
+            new ManualResetEventSlim(false);
+        private readonly int targetCaptureFrames;
+        private volatile float endpointGain;
+        private Thread? packetizerThread;
+        private uint sequence;
+        private long packetsPublished;
+        private long framesPublished;
+        private long captureFramesReceived;
+        private long captureFramesConsumed;
+        private long gapFilledFrames;
+        private long senderUnderflows;
+        private bool started;
+
+        public AudioSender(MMDevice output, AudioHub hub, int captureBufferMs)
+        {
+            this.hub = hub;
+            targetCaptureFrames = Math.Max(
+                PacketFrames * 8,
+                (captureBufferMs * SampleRate / 1000) + (PacketFrames * 6));
+            endpointVolume = output.AudioEndpointVolume;
+            UpdateEndpointGain(endpointVolume.Mute);
+            endpointVolume.OnVolumeNotification += OnVolumeNotification;
+            capture = new LowLatencyLoopbackCapture(output, captureBufferMs)
+            {
+                WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, Channels)
+            };
+            capture.DataAvailable += OnDataAvailable;
+            capture.RecordingStopped += OnRecordingStopped;
+        }
+
+        public long PacketsPublished => Interlocked.Read(ref packetsPublished);
+
+        public long FramesPublished => Interlocked.Read(ref framesPublished);
+
+        public long CaptureFramesReceived => Interlocked.Read(ref captureFramesReceived);
+
+        public long CaptureFramesConsumed => Interlocked.Read(ref captureFramesConsumed);
+
+        public long GapFilledFrames => Interlocked.Read(ref gapFilledFrames);
+
+        public long SenderUnderflows => Interlocked.Read(ref senderUnderflows);
+
+        public double CaptureQueueMs =>
+            captureBuffer.AvailableFrames * 1000.0 / SampleRate;
+
+        public double TargetCaptureQueueMs =>
+            targetCaptureFrames * 1000.0 / SampleRate;
+
+        public long CaptureDroppedFrames => captureBuffer.DroppedFrames;
+
+        public void Start()
+        {
+            if (started)
+            {
+                return;
+            }
+
+            packetizerStop.Reset();
+            packetizerThread = new Thread(PacketizerLoop)
+            {
+                IsBackground = true,
+                Name = "LAN audio packetizer",
+                Priority = ThreadPriority.AboveNormal
+            };
+            capture.StartRecording();
+            packetizerThread.Start();
+            started = true;
+        }
+
+        public void Stop()
+        {
+            if (!started)
+            {
+                return;
+            }
+
+            packetizerStop.Set();
+            if (packetizerThread != null && !packetizerThread.Join(2000))
+            {
+                Console.Error.WriteLine("Audio packetizer did not stop within two seconds.");
+            }
+            packetizerThread = null;
+            capture.StopRecording();
+            captureBuffer.Clear();
+            started = false;
+        }
+
+        private void OnDataAvailable(object? sender, WaveInEventArgs args)
+        {
+            if (args.BytesRecorded <= 0)
+            {
+                return;
+            }
+
+            int sampleCount = args.BytesRecorded / sizeof(float);
+            int frameCount = sampleCount / Channels;
+            if (frameCount <= 0)
+            {
+                return;
+            }
+
+            Interlocked.Add(ref captureFramesReceived, frameCount);
+            if (hub.ClientCount == 0)
+            {
+                return;
+            }
+
+            float[] samples = ArrayPool<float>.Shared.Rent(sampleCount);
+            try
+            {
+                Buffer.BlockCopy(args.Buffer, 0, samples, 0, sampleCount * sizeof(float));
+                captureBuffer.Write(samples, frameCount, endpointGain);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(samples);
+            }
+        }
+
+        private void PacketizerLoop()
+        {
+            var pcm = new short[PacketFrames * Channels];
+            long frequency = Stopwatch.Frequency;
+            long packetTicks = frequency * PacketFrames / SampleRate;
+            long resetTicks = frequency * ScheduleResetMilliseconds / 1000;
+            long clockBaseTicks = Stopwatch.GetTimestamp();
+            double clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long nextPacketTicks = clockBaseTicks;
+            bool primed = false;
+            bool hadClients = false;
+
+            try
+            {
+                while (!packetizerStop.IsSet)
+                {
+                    if (!WaitUntil(nextPacketTicks))
+                    {
+                        return;
+                    }
+
+                    long nowTicks = Stopwatch.GetTimestamp();
+                    if (nowTicks - nextPacketTicks > resetTicks)
+                    {
+                        captureBuffer.Clear();
+                        primed = false;
+                        nowTicks = Stopwatch.GetTimestamp();
+                        nextPacketTicks = nowTicks;
+                        clockBaseTicks = nowTicks;
+                        clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    }
+
+                    bool hasClients = hub.ClientCount > 0;
+                    if (!hasClients)
+                    {
+                        if (hadClients)
+                        {
+                            captureBuffer.Clear();
+                            primed = false;
+                        }
+                        hadClients = false;
+                        nextPacketTicks += packetTicks;
+                        continue;
+                    }
+
+                    if (!hadClients)
+                    {
+                        captureBuffer.Clear();
+                        primed = false;
+                        hadClients = true;
+                    }
+
+                    bool gapFilled = false;
+                    int availableFrames = captureBuffer.AvailableFrames;
+                    if (!primed && availableFrames >= targetCaptureFrames)
+                    {
+                        primed = true;
+                    }
+
+                    if (primed)
+                    {
+                        int queueError = availableFrames - targetCaptureFrames;
+                        int driftAdjustment = Math.Max(
+                            -5,
+                            Math.Min(
+                                5,
+                                (int)Math.Round(
+                                    queueError / (PacketFrames / 2.0))));
+                        int inputFrames = PacketFrames + driftAdjustment;
+
+                        if (!captureBuffer.TryReadResampled(pcm, PacketFrames, inputFrames))
+                        {
+                            primed = false;
+                            Interlocked.Increment(ref senderUnderflows);
+                            Array.Clear(pcm, 0, pcm.Length);
+                            gapFilled = true;
+                        }
+                        else
+                        {
+                            Interlocked.Add(ref captureFramesConsumed, inputFrames);
+                        }
+                    }
+                    else
+                    {
+                        Array.Clear(pcm, 0, pcm.Length);
+                        gapFilled = true;
+                    }
+
+                    double packetEndMs =
+                        clockBaseUnixMs +
+                        ((nextPacketTicks - clockBaseTicks) * 1000.0 / frequency);
+                    PublishPacket(pcm, packetEndMs);
+                    if (gapFilled)
+                    {
+                        Interlocked.Add(ref gapFilledFrames, PacketFrames);
+                    }
+
+                    nextPacketTicks += packetTicks;
+                }
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"Audio packetizer stopped: {exception.Message}");
+            }
+        }
+
+        private bool WaitUntil(long targetTicks)
+        {
+            while (!packetizerStop.IsSet)
+            {
+                long remainingTicks = targetTicks - Stopwatch.GetTimestamp();
+                if (remainingTicks <= 0)
+                {
+                    return true;
+                }
+
+                double remainingMs = remainingTicks * 1000.0 / Stopwatch.Frequency;
+                int waitMs = remainingMs > 2.0
+                    ? Math.Max(1, (int)Math.Floor(remainingMs) - 1)
+                    : 1;
+                if (packetizerStop.Wait(waitMs))
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private void PublishPacket(short[] pcm, double packetEndMs)
+        {
+            int payloadBytes = PacketFrames * Channels * sizeof(short);
+            byte[] packet = new byte[HeaderBytes + payloadBytes];
+            uint packetSequence = unchecked(++sequence);
+
+            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(0, 4), Magic);
+            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(4, 4), packetSequence);
+            BinaryPrimitives.WriteInt64LittleEndian(
+                packet.AsSpan(8, 8),
+                BitConverter.DoubleToInt64Bits(packetEndMs));
+            BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(16, 4), SampleRate);
+            BinaryPrimitives.WriteUInt16LittleEndian(
+                packet.AsSpan(20, 2),
+                checked((ushort)PacketFrames));
+            packet[22] = Channels;
+            packet[23] = 1; // signed 16-bit little-endian PCM
+
+            Buffer.BlockCopy(pcm, 0, packet, HeaderBytes, payloadBytes);
+            hub.Publish(packet);
+            Interlocked.Increment(ref packetsPublished);
+            Interlocked.Add(ref framesPublished, PacketFrames);
+        }
+
+        private void OnVolumeNotification(AudioVolumeNotificationData data)
+        {
+            UpdateEndpointGain(data.Muted);
+            Console.WriteLine(
+                data.Muted
+                    ? "Windows volume: muted"
+                    : $"Windows volume: {data.MasterVolume:P0}");
+        }
+
+        private void UpdateEndpointGain(bool muted)
+        {
+            endpointGain = muted
+                ? 0.0f
+                : (float)Math.Pow(10.0, endpointVolume.MasterVolumeLevel / 20.0);
+        }
+
+        private static void OnRecordingStopped(object? sender, StoppedEventArgs args)
+        {
+            if (args.Exception != null)
+            {
+                Console.Error.WriteLine($"Audio capture stopped: {args.Exception.Message}");
+            }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            endpointVolume.OnVolumeNotification -= OnVolumeNotification;
+            capture.DataAvailable -= OnDataAvailable;
+            capture.RecordingStopped -= OnRecordingStopped;
+            capture.Dispose();
+            endpointVolume.Dispose();
+            packetizerStop.Dispose();
+        }
+    }
+
+    internal sealed class StereoPcmBuffer
+    {
+        private readonly object sync = new object();
+        private readonly short[] samples;
+        private readonly int capacityFrames;
+        private readonly int channels;
+        private int readFrame;
+        private int availableFrames;
+        private long droppedFrames;
+
+        public StereoPcmBuffer(int capacityFrames, int channels)
+        {
+            this.capacityFrames = capacityFrames;
+            this.channels = channels;
+            samples = new short[capacityFrames * channels];
+        }
+
+        public int AvailableFrames
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return availableFrames;
+                }
+            }
+        }
+
+        public long DroppedFrames => Interlocked.Read(ref droppedFrames);
+
+        public void Write(float[] source, int frameCount, float gain)
+        {
+            lock (sync)
+            {
+                int sourceFrame = 0;
+                if (frameCount >= capacityFrames)
+                {
+                    int skipped = frameCount - capacityFrames;
+                    sourceFrame = skipped;
+                    frameCount = capacityFrames;
+                    readFrame = 0;
+                    availableFrames = 0;
+                    Interlocked.Add(ref droppedFrames, skipped);
+                }
+
+                int overflow = availableFrames + frameCount - capacityFrames;
+                if (overflow > 0)
+                {
+                    readFrame = (readFrame + overflow) % capacityFrames;
+                    availableFrames -= overflow;
+                    Interlocked.Add(ref droppedFrames, overflow);
+                }
+
+                int writeFrame = (readFrame + availableFrames) % capacityFrames;
+                for (int frame = 0; frame < frameCount; frame++)
+                {
+                    int destinationFrame = (writeFrame + frame) % capacityFrames;
+                    int sourceSample = (sourceFrame + frame) * channels;
+                    int destinationSample = destinationFrame * channels;
+                    for (int channel = 0; channel < channels; channel++)
+                    {
+                        float value = Math.Max(
+                            -1.0f,
+                            Math.Min(1.0f, source[sourceSample + channel] * gain));
+                        samples[destinationSample + channel] = value <= -1.0f
+                            ? short.MinValue
+                            : (short)Math.Round(value * short.MaxValue);
+                    }
+                }
+                availableFrames += frameCount;
+            }
+        }
+
+        public bool TryReadResampled(short[] destination, int outputFrames, int inputFrames)
+        {
+            lock (sync)
+            {
+                if (availableFrames < inputFrames)
+                {
+                    return false;
+                }
+
+                if (inputFrames == outputFrames)
+                {
+                    for (int frame = 0; frame < outputFrames; frame++)
+                    {
+                        int sourceFrame = (readFrame + frame) % capacityFrames;
+                        Array.Copy(
+                            samples,
+                            sourceFrame * channels,
+                            destination,
+                            frame * channels,
+                            channels);
+                    }
+                }
+                else
+                {
+                    double scale = (inputFrames - 1.0) / (outputFrames - 1.0);
+                    for (int frame = 0; frame < outputFrames; frame++)
+                    {
+                        double position = frame * scale;
+                        int firstOffset = (int)Math.Floor(position);
+                        int secondOffset = Math.Min(inputFrames - 1, firstOffset + 1);
+                        double fraction = position - firstOffset;
+                        int firstFrame = (readFrame + firstOffset) % capacityFrames;
+                        int secondFrame = (readFrame + secondOffset) % capacityFrames;
+                        for (int channel = 0; channel < channels; channel++)
+                        {
+                            short first = samples[firstFrame * channels + channel];
+                            short second = samples[secondFrame * channels + channel];
+                            destination[frame * channels + channel] =
+                                (short)Math.Round(first + ((second - first) * fraction));
+                        }
+                    }
+                }
+
+                readFrame = (readFrame + inputFrames) % capacityFrames;
+                availableFrames -= inputFrames;
+                return true;
+            }
+        }
+
+        public void Clear()
+        {
+            lock (sync)
+            {
+                readFrame = 0;
+                availableFrames = 0;
+            }
+        }
+    }
+
+    internal sealed class AudioHub
+    {
+        private readonly ConcurrentDictionary<Guid, Client> clients =
+            new ConcurrentDictionary<Guid, Client>();
+
+        public int ClientCount => clients.Count;
+
+        public void Publish(byte[] packet)
+        {
+            foreach (Client client in clients.Values)
+            {
+                client.Queue.Writer.TryWrite(packet);
+            }
+        }
+
+        public async Task RunClientAsync(WebSocket socket, CancellationToken cancellationToken)
+        {
+            var client = new Client(socket);
+            clients[client.Id] = client;
+            Console.WriteLine($"Receiver connected ({clients.Count} total).");
+
+            try
+            {
+                Task sendTask = SendLoopAsync(client, cancellationToken);
+                Task receiveTask = ReceiveLoopAsync(client, cancellationToken);
+                await Task.WhenAny(sendTask, receiveTask);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (WebSocketException)
+            {
+            }
+            finally
+            {
+                clients.TryRemove(client.Id, out _);
+                client.Queue.Writer.TryComplete();
+                if (socket.State == WebSocketState.Open ||
+                    socket.State == WebSocketState.CloseReceived)
+                {
+                    try
+                    {
+                        await socket.CloseAsync(
+                            WebSocketCloseStatus.NormalClosure,
+                            "Receiver disconnected",
+                            CancellationToken.None);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                Console.WriteLine($"Receiver disconnected ({clients.Count} total).");
+            }
+        }
+
+        private static async Task SendLoopAsync(Client client, CancellationToken cancellationToken)
+        {
+            while (await client.Queue.Reader.WaitToReadAsync(cancellationToken))
+            {
+                while (client.Queue.Reader.TryRead(out byte[] packet))
+                {
+                    await client.Socket.SendAsync(
+                        new ArraySegment<byte>(packet),
+                        WebSocketMessageType.Binary,
+                        true,
+                        cancellationToken);
+                }
+            }
+        }
+
+        private static async Task ReceiveLoopAsync(Client client, CancellationToken cancellationToken)
+        {
+            var buffer = new byte[1024];
+            while (client.Socket.State == WebSocketState.Open)
+            {
+                WebSocketReceiveResult result = await client.Socket.ReceiveAsync(
+                    new ArraySegment<byte>(buffer),
+                    cancellationToken);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    return;
+                }
+            }
+        }
+
+        private sealed class Client
+        {
+            public Client(WebSocket socket)
+            {
+                Socket = socket;
+                Queue = Channel.CreateBounded<byte[]>(
+                    new BoundedChannelOptions(40)
+                    {
+                        SingleReader = true,
+                        SingleWriter = false,
+                        FullMode = BoundedChannelFullMode.DropOldest
+                    });
+            }
+
+            public Guid Id { get; } = Guid.NewGuid();
+            public WebSocket Socket { get; }
+            public Channel<byte[]> Queue { get; }
+        }
+    }
+
+    internal static class TestTone
+    {
+        private static readonly object Gate = new object();
+        private static CancellationTokenSource? active;
+
+        public static void Start()
+        {
+            CancellationTokenSource cancellation;
+            lock (Gate)
+            {
+                if (active != null)
+                {
+                    return;
+                }
+
+                cancellation = new CancellationTokenSource();
+                active = cancellation;
+            }
+
+            _ = PlayAsync(cancellation);
+        }
+
+        public static void Stop()
+        {
+            CancellationTokenSource? cancellation;
+            lock (Gate)
+            {
+                cancellation = active;
+            }
+
+            cancellation?.Cancel();
+        }
+
+        private static async Task PlayAsync(CancellationTokenSource cancellation)
+        {
+            try
+            {
+                using var devices = new MMDeviceEnumerator();
+                using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                using var player = new WasapiOut(
+                    output,
+                    AudioClientShareMode.Shared,
+                    true,
+                    20);
+
+                var signal = new SignalGenerator(48000, 2)
+                {
+                    Frequency = 880,
+                    Gain = 0.16,
+                    Type = SignalGeneratorType.Sin
+                }.Take(TimeSpan.FromMinutes(10));
+
+                var finished = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                player.PlaybackStopped += (_, eventArgs) =>
+                {
+                    if (eventArgs.Exception == null)
+                    {
+                        finished.TrySetResult(true);
+                    }
+                    else
+                    {
+                        finished.TrySetException(eventArgs.Exception);
+                    }
+                };
+
+                player.Init(signal);
+                using var registration = cancellation.Token.Register(player.Stop);
+                player.Play();
+                await finished.Task;
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"Test tone failed: {exception.Message}");
+            }
+            finally
+            {
+                lock (Gate)
+                {
+                    if (ReferenceEquals(active, cancellation))
+                    {
+                        active = null;
+                    }
+                }
+
+                cancellation.Dispose();
+            }
+        }
+    }
+}

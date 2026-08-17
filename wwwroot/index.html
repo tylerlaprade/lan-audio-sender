@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101317">
+  <link rel="icon" href="data:,">
+  <title>LAN Audio Viability Test</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">LOW-LATENCY PROTOTYPE</p>
+      <h1>LAN Audio Test</h1>
+      <p class="lede">Listen to this Windows PC through the MacBook and decide whether the delay is usable for League.</p>
+    </header>
+
+    <section class="controls card">
+      <button id="start" class="primary">Start live PC audio</button>
+      <button id="tone">Run continuous tone test</button>
+      <p class="hint">Either button connects the Mac automatically.</p>
+
+      <label for="buffer">
+        Safety buffer
+        <output id="bufferValue">25 ms</output>
+      </label>
+      <input id="buffer" type="range" min="10" max="80" step="5" value="25">
+      <p class="hint"><strong>Lower = faster.</strong> Lower it until audio crackles, then raise it one step.</p>
+    </section>
+
+    <section class="metrics">
+      <article class="metric card">
+        <span>Status</span>
+        <strong id="status">Not started</strong>
+      </article>
+      <article class="metric card">
+        <span>Estimated ear delay</span>
+        <strong id="latency">—</strong>
+      </article>
+      <article class="metric card">
+        <span>Audio waiting</span>
+        <strong id="queued">—</strong>
+      </article>
+      <article class="metric card">
+        <span>Tone underruns</span>
+        <strong id="underruns">0</strong>
+      </article>
+      <article class="metric card">
+        <span>Network losses</span>
+        <strong id="missing">0</strong>
+      </article>
+      <article class="metric card">
+        <span>Browser overhead</span>
+        <strong id="outputBuffer">—</strong>
+      </article>
+    </section>
+
+    <section class="card">
+      <strong>What the numbers mean</strong>
+      <p class="hint">Safety buffer is the only setting you need to change. Ear delay should be low; tone underruns and network losses should stay near zero. Underruns are counted only during the continuous tone because normal videos contain legitimate silence.</p>
+    </section>
+
+    <section class="card">
+      <strong>Continue on the Mac</strong>
+      <p class="hint">Copy this into Codex running on the MacBook.</p>
+      <textarea id="macPrompt" class="handoff" readonly>Build and run a minimal native macOS Swift command-line receiver for the existing Windows LAN audio sender at ws://192.168.1.20:8787/ws.
+
+Goal: determine whether native Core Audio eliminates the browser receiver's crackles while keeping gaming latency low. Do not build a polished UI.
+
+Use Core Audio via AVAudioEngine with AVAudioSourceNode, or a lower-level Audio Unit render callback. The render thread must pull from a preallocated stereo ring buffer; do not allocate memory, take locks, perform network I/O, or log from the render callback. Receive binary WebSocket messages with URLSessionWebSocketTask. Keep WebSocket for this first native spike; consider UDP only if measurements show TCP/WebSocket blocking.
+
+Each WebSocket message contains:
+- Bytes 0–3: ASCII "LAT1"
+- Offset 4: UInt32 little-endian sequence number
+- Offset 8: Float64 little-endian sender packet-end Unix time in milliseconds
+- Offset 16: UInt32 little-endian sample rate (48000)
+- Offset 20: UInt16 little-endian frame count (normally 240 = 5 ms)
+- Offset 22: UInt8 channels (2)
+- Offset 23: UInt8 format (1 = signed Int16 little-endian)
+- Offset 24 onward: interleaved stereo PCM
+
+Start with an adjustable 20 ms receiver buffer and expose a CLI flag covering 10–40 ms. Handle PC/Mac clock drift with gentle rate correction or occasional controlled sample adjustment rather than periodic large buffer flushes. Log estimated end-to-end latency, queued milliseconds, underruns, missing sequence numbers, packet-arrival jitter, and test duration every two seconds.
+
+Useful HTTP endpoints on the same server:
+- GET /clock returns Windows Unix time in milliseconds
+- POST /tone/start and /tone/stop control the continuous test tone
+- POST /telemetry accepts the existing telemetry fields if useful
+
+Compile and test directly on this MacBook's built-in speakers. Success means five continuous minutes with no audible crackles, a 15–25 ms receiver buffer, and roughly 40–60 ms total latency. Stop after the minimal viability test and report measurements before adding UI, packaging, or UDP.</textarea>
+      <button id="copyPrompt">Copy Mac build prompt</button>
+    </section>
+
+    <p class="footnote">Raw measurements are logged on the Windows PC for later analysis. The page does not make a viability judgment.</p>
+  </main>
+
+  <script src="/receiver.js"></script>
+</body>
+</html>
