@@ -172,7 +172,7 @@ namespace LanAudioTest
                 .Build();
 
             Console.WriteLine();
-            Console.WriteLine("LAN Audio Viability Test");
+            Console.WriteLine("LAN Audio Sender");
             Console.WriteLine("------------------------");
             Console.WriteLine($"Capturing: {output.FriendlyName}");
             Console.WriteLine($"Format:    48,000 Hz stereo PCM");

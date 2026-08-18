@@ -1,11 +1,15 @@
-# LAN Audio Viability Test
+# LAN Audio Sender
 
-This is a deliberately small test for streaming this Windows PC's complete
-audio mix to a MacBook with as little delay as a browser-based receiver allows.
-It sends uncompressed 48 kHz stereo PCM in 5 ms packets. It does not use
-Bluetooth, WebRTC, an audio codec, or the internet.
+LAN Audio Sender streams this Windows PC's complete audio mix to another device
+on the same local network with very low delay. It sends uncompressed 48 kHz
+stereo PCM in 5 ms packets. It does not use Bluetooth, WebRTC, an audio codec,
+or the internet.
 
-## Run the test
+The native Mac receiver used for everyday listening is maintained separately.
+This repository also includes the original browser receiver for setup,
+diagnostics, and fallback use.
+
+## Run the sender
 
 1. Put the Windows PC and MacBook on the same normal home network. Avoid a
    guest Wi-Fi network or a VPN that blocks local-network traffic.
@@ -13,13 +17,16 @@ Bluetooth, WebRTC, an audio codec, or the internet.
 3. If Windows Firewall asks, allow access on **Private networks** only.
 4. The Windows window prints a URL such as `http://192.168.1.20:8787`.
    Open that URL in Safari or Chrome on the MacBook.
-5. Click **Start listening**, then **Play 3-second test tone**.
+5. For the browser receiver, click **Start listening**, then optionally use
+   **Play 3-second test tone**.
 6. Start at a 25 ms target buffer. Lower it until audio becomes unstable, then
    raise it one step.
 7. Test attacks, abilities, and pings in League's Practice Tool for several
    minutes. What you feel during play matters more than the estimated number.
 
-Press Ctrl+C in the Windows window to stop the sender.
+Press Ctrl+C in the Windows window to stop the sender. The launcher keeps its
+original `Start-LAN-Audio-Test.cmd` filename so existing shortcuts continue to
+work; the application itself is named **LAN Audio Sender**.
 
 ## Interpret the result
 
