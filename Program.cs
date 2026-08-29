@@ -37,7 +37,8 @@ namespace LanAudioTest
             using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var hub = new AudioHub();
             var telemetry = new TelemetryStore();
-            using var sender = new AudioSender(output, hub, captureBufferMs);
+            using var udp = new UdpRoster();
+            using var sender = new AudioSender(output, hub, udp, captureBufferMs);
 
             sender.Start();
 
@@ -127,6 +128,49 @@ namespace LanAudioTest
                                 return;
                             }
 
+                            if (context.Request.Path == "/udp/subscribe" &&
+                                HttpMethods.IsPost(context.Request.Method))
+                            {
+                                if (context.Request.ContentLength > 256)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                                    return;
+                                }
+
+                                UdpSubscribeRequest? request;
+                                try
+                                {
+                                    request = await JsonSerializer.DeserializeAsync<UdpSubscribeRequest>(
+                                        context.Request.Body,
+                                        TelemetryStore.JsonOptions,
+                                        context.RequestAborted);
+                                }
+                                catch (JsonException)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    return;
+                                }
+
+                                IPAddress? address = context.Connection.RemoteIpAddress;
+                                if (request == null ||
+                                    request.Port < 1 ||
+                                    request.Port > 65535 ||
+                                    address == null)
+                                {
+                                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                                    return;
+                                }
+
+                                if (address.IsIPv4MappedToIPv6)
+                                {
+                                    address = address.MapToIPv4();
+                                }
+
+                                udp.Touch(address, request.Port);
+                                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                                return;
+                            }
+
                             if (context.Request.Path == "/status")
                             {
                                 context.Response.ContentType = "application/json";
@@ -134,7 +178,8 @@ namespace LanAudioTest
                                 await context.Response.WriteAsync(JsonSerializer.Serialize(
                                     new
                                     {
-                                        clients = hub.ClientCount,
+                                        clients = hub.ClientCount + udp.Count,
+                                        udpClients = udp.Count,
                                         packets = sender.PacketsPublished,
                                         frames = sender.FramesPublished,
                                         captureFrames = sender.CaptureFramesReceived,
@@ -177,6 +222,7 @@ namespace LanAudioTest
             Console.WriteLine($"Capturing: {output.FriendlyName}");
             Console.WriteLine($"Format:    48,000 Hz stereo PCM");
             Console.WriteLine($"Capture:   {captureBufferMs} ms requested WASAPI buffer");
+            Console.WriteLine($"Prime:     {sender.TargetCaptureQueueMs:0} ms send queue");
             Console.WriteLine();
             Console.WriteLine("Open one of these URLs on the MacBook:");
             foreach (IPAddress address in GetLanAddresses())
@@ -355,6 +401,7 @@ namespace LanAudioTest
 
         private readonly LowLatencyLoopbackCapture capture;
         private readonly AudioHub hub;
+        private readonly UdpRoster udp;
         private readonly AudioEndpointVolume endpointVolume;
         private readonly StereoPcmBuffer captureBuffer =
             new StereoPcmBuffer(SampleRate / 2, Channels);
@@ -372,12 +419,13 @@ namespace LanAudioTest
         private long senderUnderflows;
         private bool started;
 
-        public AudioSender(MMDevice output, AudioHub hub, int captureBufferMs)
+        public AudioSender(MMDevice output, AudioHub hub, UdpRoster udp, int captureBufferMs)
         {
             this.hub = hub;
+            this.udp = udp;
             targetCaptureFrames = Math.Max(
-                PacketFrames * 8,
-                (captureBufferMs * SampleRate / 1000) + (PacketFrames * 6));
+                PacketFrames * 2,
+                captureBufferMs * SampleRate / 1000);
             endpointVolume = output.AudioEndpointVolume;
             UpdateEndpointGain(endpointVolume.Mute);
             endpointVolume.OnVolumeNotification += OnVolumeNotification;
@@ -461,7 +509,7 @@ namespace LanAudioTest
             }
 
             Interlocked.Add(ref captureFramesReceived, frameCount);
-            if (hub.ClientCount == 0)
+            if (hub.ClientCount == 0 && udp.Count == 0)
             {
                 return;
             }
@@ -510,7 +558,7 @@ namespace LanAudioTest
                         clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     }
 
-                    bool hasClients = hub.ClientCount > 0;
+                    bool hasClients = hub.ClientCount > 0 || udp.Count > 0;
                     if (!hasClients)
                     {
                         if (hadClients)
@@ -627,6 +675,7 @@ namespace LanAudioTest
 
             Buffer.BlockCopy(pcm, 0, packet, HeaderBytes, payloadBytes);
             hub.Publish(packet);
+            udp.Publish(packet);
             Interlocked.Increment(ref packetsPublished);
             Interlocked.Add(ref framesPublished, PacketFrames);
         }
@@ -796,6 +845,94 @@ namespace LanAudioTest
                 readFrame = 0;
                 availableFrames = 0;
             }
+        }
+    }
+
+    internal sealed class UdpSubscribeRequest
+    {
+        public int Port { get; set; }
+    }
+
+    internal sealed class UdpRoster : IDisposable
+    {
+        private readonly ConcurrentDictionary<string, Subscriber> subscribers =
+            new ConcurrentDictionary<string, Subscriber>();
+        private readonly Socket socket;
+
+        public UdpRoster()
+        {
+            socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp)
+            {
+                DualMode = true
+            };
+        }
+
+        public int Count => subscribers.Count;
+
+        public void Touch(IPAddress address, int port)
+        {
+            var endPoint = new IPEndPoint(address, port);
+            string key = endPoint.ToString();
+            bool added = false;
+            subscribers.AddOrUpdate(
+                key,
+                _ =>
+                {
+                    added = true;
+                    return new Subscriber(endPoint);
+                },
+                (_, existing) =>
+                {
+                    existing.LastSeenTicks = Stopwatch.GetTimestamp();
+                    return existing;
+                });
+            if (added)
+            {
+                Console.WriteLine($"UDP receiver {endPoint} ({subscribers.Count} total).");
+            }
+        }
+
+        public void Publish(byte[] packet)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long ttl = Stopwatch.Frequency * 10;
+            foreach (KeyValuePair<string, Subscriber> pair in subscribers)
+            {
+                if (now - pair.Value.LastSeenTicks > ttl)
+                {
+                    if (subscribers.TryRemove(pair.Key, out _))
+                    {
+                        Console.WriteLine(
+                            $"UDP receiver timed out {pair.Value.EndPoint} ({subscribers.Count} total).");
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    socket.SendTo(packet, pair.Value.EndPoint);
+                }
+                catch (SocketException)
+                {
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            socket.Dispose();
+        }
+
+        private sealed class Subscriber
+        {
+            public Subscriber(IPEndPoint endPoint)
+            {
+                EndPoint = endPoint;
+                LastSeenTicks = Stopwatch.GetTimestamp();
+            }
+
+            public IPEndPoint EndPoint { get; }
+            public long LastSeenTicks { get; set; }
         }
     }
 
