@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Channels;
@@ -32,13 +33,19 @@ namespace LanAudioTest
         {
             int port = ReadIntArgument(args, "--port", DefaultPort, 1024, 65535);
             int captureBufferMs = ReadIntArgument(args, "--capture-buffer-ms", 20, 5, 100);
+            int sendQueueMs = ReadIntArgument(args, "--send-queue-ms", 20, 10, 100);
 
             using var devices = new MMDeviceEnumerator();
             using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var hub = new AudioHub();
             var telemetry = new TelemetryStore();
             using var udp = new UdpRoster();
-            using var sender = new AudioSender(output, hub, udp, captureBufferMs);
+            using var sender = new AudioSender(
+                output,
+                hub,
+                udp,
+                captureBufferMs,
+                sendQueueMs);
 
             sender.Start();
 
@@ -166,7 +173,13 @@ namespace LanAudioTest
                                     address = address.MapToIPv4();
                                 }
 
-                                udp.Touch(address, request.Port);
+                                if (!udp.Touch(address, request.Port))
+                                {
+                                    context.Response.StatusCode =
+                                        StatusCodes.Status429TooManyRequests;
+                                    return;
+                                }
+
                                 context.Response.StatusCode = StatusCodes.Status204NoContent;
                                 return;
                             }
@@ -189,6 +202,11 @@ namespace LanAudioTest
                                         captureQueueMs = sender.CaptureQueueMs,
                                         targetCaptureQueueMs = sender.TargetCaptureQueueMs,
                                         captureDroppedFrames = sender.CaptureDroppedFrames,
+                                        captureMmcssActive = AudioThreadScheduling.IsActive,
+                                        udpQueuedPackets = udp.QueuedPackets,
+                                        udpQueueDrops = udp.QueueDrops,
+                                        udpPacketsSent = udp.PacketsSent,
+                                        udpSendErrors = udp.SendErrors,
                                         telemetry = telemetry.Latest
                                     },
                                     TelemetryStore.JsonOptions));
@@ -222,7 +240,7 @@ namespace LanAudioTest
             Console.WriteLine($"Capturing: {output.FriendlyName}");
             Console.WriteLine($"Format:    48,000 Hz stereo PCM");
             Console.WriteLine($"Capture:   {captureBufferMs} ms requested WASAPI buffer");
-            Console.WriteLine($"Prime:     {sender.TargetCaptureQueueMs:0} ms send queue");
+            Console.WriteLine($"Queue:     {sender.TargetCaptureQueueMs:0} ms send queue");
             Console.WriteLine();
             Console.WriteLine("Open one of these URLs on the MacBook:");
             foreach (IPAddress address in GetLanAddresses())
@@ -292,6 +310,74 @@ namespace LanAudioTest
         protected override AudioClientStreamFlags GetAudioClientStreamFlags()
         {
             return AudioClientStreamFlags.Loopback | base.GetAudioClientStreamFlags();
+        }
+    }
+
+    internal static class AudioThreadScheduling
+    {
+        [ThreadStatic]
+        private static IntPtr mmcssHandle;
+
+        [ThreadStatic]
+        private static bool attempted;
+
+        private static int activeRegistrations;
+
+        public static bool IsActive => Volatile.Read(ref activeRegistrations) > 0;
+
+        public static void EnterProAudioThread()
+        {
+            if (attempted)
+            {
+                return;
+            }
+
+            attempted = true;
+            Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+            uint taskIndex = 0;
+            mmcssHandle = AvSetMmThreadCharacteristics("Pro Audio", ref taskIndex);
+            if (mmcssHandle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            AvSetMmThreadPriority(mmcssHandle, AvrtPriority.High);
+            Interlocked.Increment(ref activeRegistrations);
+        }
+
+        public static void ExitProAudioThread()
+        {
+            if (mmcssHandle != IntPtr.Zero)
+            {
+                AvRevertMmThreadCharacteristics(mmcssHandle);
+                mmcssHandle = IntPtr.Zero;
+                Interlocked.Decrement(ref activeRegistrations);
+            }
+            attempted = false;
+        }
+
+        [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr AvSetMmThreadCharacteristics(
+            string taskName,
+            ref uint taskIndex);
+
+        [DllImport("avrt.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AvSetMmThreadPriority(
+            IntPtr avrtHandle,
+            AvrtPriority priority);
+
+        [DllImport("avrt.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
+
+        private enum AvrtPriority
+        {
+            VeryLow = -2,
+            Low = -1,
+            Normal = 0,
+            High = 1,
+            Critical = 2
         }
     }
 
@@ -419,13 +505,18 @@ namespace LanAudioTest
         private long senderUnderflows;
         private bool started;
 
-        public AudioSender(MMDevice output, AudioHub hub, UdpRoster udp, int captureBufferMs)
+        public AudioSender(
+            MMDevice output,
+            AudioHub hub,
+            UdpRoster udp,
+            int captureBufferMs,
+            int sendQueueMs)
         {
             this.hub = hub;
             this.udp = udp;
             targetCaptureFrames = Math.Max(
                 PacketFrames * 2,
-                captureBufferMs * SampleRate / 1000);
+                sendQueueMs * SampleRate / 1000);
             endpointVolume = output.AudioEndpointVolume;
             UpdateEndpointGain(endpointVolume.Mute);
             endpointVolume.OnVolumeNotification += OnVolumeNotification;
@@ -496,6 +587,7 @@ namespace LanAudioTest
 
         private void OnDataAvailable(object? sender, WaveInEventArgs args)
         {
+            AudioThreadScheduling.EnterProAudioThread();
             if (args.BytesRecorded <= 0)
             {
                 return;
@@ -528,6 +620,7 @@ namespace LanAudioTest
 
         private void PacketizerLoop()
         {
+            AudioThreadScheduling.EnterProAudioThread();
             var pcm = new short[PacketFrames * Channels];
             long frequency = Stopwatch.Frequency;
             long packetTicks = frequency * PacketFrames / SampleRate;
@@ -630,6 +723,10 @@ namespace LanAudioTest
             {
                 Console.Error.WriteLine($"Audio packetizer stopped: {exception.Message}");
             }
+            finally
+            {
+                AudioThreadScheduling.ExitProAudioThread();
+            }
         }
 
         private bool WaitUntil(long targetTicks)
@@ -698,6 +795,7 @@ namespace LanAudioTest
 
         private static void OnRecordingStopped(object? sender, StoppedEventArgs args)
         {
+            AudioThreadScheduling.ExitProAudioThread();
             if (args.Exception != null)
             {
                 Console.Error.WriteLine($"Audio capture stopped: {args.Exception.Message}");
@@ -855,44 +953,141 @@ namespace LanAudioTest
 
     internal sealed class UdpRoster : IDisposable
     {
+        private const int MaxSubscribers = 8;
+        private const int MaxQueuedPackets = 4;
         private readonly ConcurrentDictionary<string, Subscriber> subscribers =
             new ConcurrentDictionary<string, Subscriber>();
+        private readonly object queueGate = new object();
+        private readonly Queue<byte[]> sendQueue = new Queue<byte[]>();
+        private readonly AutoResetEvent sendSignal = new AutoResetEvent(false);
         private readonly Socket socket;
+        private readonly Thread sendThread;
+        private long queueDrops;
+        private long packetsSent;
+        private long sendErrors;
+        private bool stopping;
 
         public UdpRoster()
         {
             socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp)
             {
-                DualMode = true
+                DualMode = true,
+                Blocking = false
             };
+            sendThread = new Thread(SendLoop)
+            {
+                IsBackground = true,
+                Name = "LAN audio UDP sender",
+                Priority = ThreadPriority.AboveNormal
+            };
+            sendThread.Start();
         }
 
         public int Count => subscribers.Count;
 
-        public void Touch(IPAddress address, int port)
+        public int QueuedPackets
+        {
+            get
+            {
+                lock (queueGate)
+                {
+                    return sendQueue.Count;
+                }
+            }
+        }
+
+        public long QueueDrops => Interlocked.Read(ref queueDrops);
+
+        public long PacketsSent => Interlocked.Read(ref packetsSent);
+
+        public long SendErrors => Interlocked.Read(ref sendErrors);
+
+        public bool Touch(IPAddress address, int port)
         {
             var endPoint = new IPEndPoint(address, port);
             string key = endPoint.ToString();
-            bool added = false;
-            subscribers.AddOrUpdate(
-                key,
-                _ =>
-                {
-                    added = true;
-                    return new Subscriber(endPoint);
-                },
-                (_, existing) =>
-                {
-                    existing.LastSeenTicks = Stopwatch.GetTimestamp();
-                    return existing;
-                });
-            if (added)
+            while (true)
             {
-                Console.WriteLine($"UDP receiver {endPoint} ({subscribers.Count} total).");
+                if (subscribers.TryGetValue(key, out Subscriber? existing))
+                {
+                    existing.Touch();
+                    return true;
+                }
+
+                if (subscribers.Count >= MaxSubscribers)
+                {
+                    return false;
+                }
+
+                if (subscribers.TryAdd(key, new Subscriber(endPoint)))
+                {
+                    Console.WriteLine($"UDP receiver {endPoint} ({subscribers.Count} total).");
+                    return true;
+                }
             }
         }
 
         public void Publish(byte[] packet)
+        {
+            if (subscribers.IsEmpty)
+            {
+                return;
+            }
+
+            lock (queueGate)
+            {
+                if (stopping)
+                {
+                    return;
+                }
+
+                if (sendQueue.Count >= MaxQueuedPackets)
+                {
+                    sendQueue.Dequeue();
+                    Interlocked.Increment(ref queueDrops);
+                }
+
+                sendQueue.Enqueue(packet);
+            }
+            sendSignal.Set();
+        }
+
+        private void SendLoop()
+        {
+            AudioThreadScheduling.EnterProAudioThread();
+            try
+            {
+                while (true)
+                {
+                    byte[]? packet = null;
+                    lock (queueGate)
+                    {
+                        if (sendQueue.Count > 0)
+                        {
+                            packet = sendQueue.Dequeue();
+                        }
+                        else if (stopping)
+                        {
+                            return;
+                        }
+                    }
+
+                    if (packet == null)
+                    {
+                        sendSignal.WaitOne();
+                        continue;
+                    }
+
+                    SendPacket(packet);
+                }
+            }
+            finally
+            {
+                AudioThreadScheduling.ExitProAudioThread();
+            }
+        }
+
+        private void SendPacket(byte[] packet)
         {
             long now = Stopwatch.GetTimestamp();
             long ttl = Stopwatch.Frequency * 10;
@@ -911,16 +1106,29 @@ namespace LanAudioTest
                 try
                 {
                     socket.SendTo(packet, pair.Value.EndPoint);
+                    Interlocked.Increment(ref packetsSent);
                 }
                 catch (SocketException)
                 {
+                    Interlocked.Increment(ref sendErrors);
                 }
             }
         }
 
         public void Dispose()
         {
+            lock (queueGate)
+            {
+                stopping = true;
+                sendQueue.Clear();
+            }
+            sendSignal.Set();
+            if (!sendThread.Join(2000))
+            {
+                Console.Error.WriteLine("UDP sender did not stop within two seconds.");
+            }
             socket.Dispose();
+            sendSignal.Dispose();
         }
 
         private sealed class Subscriber
@@ -928,11 +1136,19 @@ namespace LanAudioTest
             public Subscriber(IPEndPoint endPoint)
             {
                 EndPoint = endPoint;
-                LastSeenTicks = Stopwatch.GetTimestamp();
+                lastSeenTicks = Stopwatch.GetTimestamp();
             }
 
             public IPEndPoint EndPoint { get; }
-            public long LastSeenTicks { get; set; }
+
+            public long LastSeenTicks => Interlocked.Read(ref lastSeenTicks);
+
+            private long lastSeenTicks;
+
+            public void Touch()
+            {
+                Interlocked.Exchange(ref lastSeenTicks, Stopwatch.GetTimestamp());
+            }
         }
     }
 

@@ -28,6 +28,17 @@ Press Ctrl+C in the Windows window to stop the sender. The launcher keeps its
 original `Start-LAN-Audio-Test.cmd` filename so existing shortcuts continue to
 work; the application itself is named **LAN Audio Sender**.
 
+The launcher requests a 10 ms WASAPI capture buffer and independently keeps a
+30 ms Windows send queue. These are deliberately separate settings:
+
+- `--capture-buffer-ms` controls how often Windows is asked to deliver captured
+  audio.
+- `--send-queue-ms` controls how much captured audio protects the packetizer
+  from Windows scheduling jitter.
+
+If `senderUnderflows` increases during normal use, raise `--send-queue-ms` in
+5 ms steps. A 40 ms send queue remains the conservative fallback for this PC.
+
 ## Interpret the result
 
 - **Promising:** about 65 ms or less, no missing packets, and League feels
@@ -49,11 +60,18 @@ physical acoustic delay.
 - Windows capture is event-driven and feeds a small drift-corrected ring
   buffer. A dedicated packet clock always emits complete 5 ms packets at
   48 kHz; capture gaps are represented as silence instead of draining and
-  restarting the Mac receiver's buffer.
+  restarting the Mac receiver's buffer. The capture, packetizer, and UDP sender
+  register with Windows multimedia scheduling while they run.
+- The native receiver binds a UDP port and refreshes `POST /udp/subscribe` with
+  JSON such as `{"port": 54321}` every few seconds. Subscriptions expire after
+  10 seconds. UDP uses a bounded skip-to-live queue so slow network sends never
+  block the Windows audio packetizer.
+- The browser receiver continues to use `GET /ws` as a diagnostic and fallback
+  path. UDP and WebSocket carry the same `LAT1` packet format.
 - `GET /status` exposes sender-side diagnostics including captured and
   consumed frames, gap-filled frames, capture-queue depth, dropped frames,
-  and sender underflows. This distinguishes Windows capture trouble from
-  actual network packet loss.
+  sender underflows, UDP queue drops, UDP packets sent, and UDP send errors.
+  This distinguishes Windows capture trouble from actual network packet loss.
 - The sender is intentionally LAN-only and unencrypted. Stop it when finished,
   and do not expose port 8787 to the public internet.
 - If the page cannot connect, confirm both devices are on the same non-guest

@@ -14,7 +14,7 @@ if errorlevel 88 (
 echo Starting LAN Audio Sender...
 echo Close this window to stop it.
 echo.
-LanAudioTest.exe --capture-buffer-ms 10
+LanAudioTest.exe --capture-buffer-ms 10 --send-queue-ms 30
 
 if errorlevel 1 (
   echo.

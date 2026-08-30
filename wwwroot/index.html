@@ -64,13 +64,15 @@
     <section class="card">
       <strong>Continue on the Mac</strong>
       <p class="hint">Copy this into Codex running on the MacBook.</p>
-      <textarea id="macPrompt" class="handoff" readonly>Build and run a minimal native macOS Swift command-line receiver for the existing Windows LAN audio sender at ws://192.168.1.20:8787/ws.
+      <textarea id="macPrompt" class="handoff" readonly>Build or update the native macOS Swift command-line receiver for the Windows LAN audio sender at http://192.168.1.20:8787.
 
-Goal: determine whether native Core Audio eliminates the browser receiver's crackles while keeping gaming latency low. Do not build a polished UI.
+Goal: receive the everyday audio path over UDP with low latency and skip stale audio rather than playing it late. Do not build a polished UI.
 
-Use Core Audio via AVAudioEngine with AVAudioSourceNode, or a lower-level Audio Unit render callback. The render thread must pull from a preallocated stereo ring buffer; do not allocate memory, take locks, perform network I/O, or log from the render callback. Receive binary WebSocket messages with URLSessionWebSocketTask. Keep WebSocket for this first native spike; consider UDP only if measurements show TCP/WebSocket blocking.
+Bind a UDP socket on the Mac, then POST JSON such as {"port": 54321} to /udp/subscribe using the bound port. Refresh the subscription every 2–3 seconds; the sender expires it after 10 seconds. Receive UDP on a background network thread. Keep ws://192.168.1.20:8787/ws only as a diagnostic fallback.
 
-Each WebSocket message contains:
+Use Core Audio via AVAudioEngine with AVAudioSourceNode, or a lower-level Audio Unit render callback. The render thread must pull from a preallocated stereo ring buffer; do not allocate memory, take locks, perform network I/O, or log from the render callback.
+
+Each UDP datagram (and each WebSocket fallback message) contains:
 - Bytes 0–3: ASCII "LAT1"
 - Offset 4: UInt32 little-endian sequence number
 - Offset 8: Float64 little-endian sender packet-end Unix time in milliseconds
@@ -80,14 +82,15 @@ Each WebSocket message contains:
 - Offset 23: UInt8 format (1 = signed Int16 little-endian)
 - Offset 24 onward: interleaved stereo PCM
 
-Start with an adjustable 20 ms receiver buffer and expose a CLI flag covering 10–40 ms. Handle PC/Mac clock drift with gentle rate correction or occasional controlled sample adjustment rather than periodic large buffer flushes. Log estimated end-to-end latency, queued milliseconds, underruns, missing sequence numbers, packet-arrival jitter, and test duration every two seconds.
+Start with an adjustable 20 ms receiver buffer and expose a CLI flag covering 10–40 ms. Handle PC/Mac clock drift with gentle rate correction or occasional controlled sample adjustment rather than periodic large buffer flushes. Keep network and audio queues bounded. If queued audio grows beyond the useful target, discard stale packets and re-prime close to the target instead of playing old audio late. Log estimated end-to-end latency, queued milliseconds, underruns, missing sequence numbers, packet-arrival jitter, skip-to-live events, and test duration every two seconds.
 
 Useful HTTP endpoints on the same server:
 - GET /clock returns Windows Unix time in milliseconds
 - POST /tone/start and /tone/stop control the continuous test tone
 - POST /telemetry accepts the existing telemetry fields if useful
+- GET /status reports sender underflows plus UDP queue/send counters
 
-Compile and test directly on this MacBook's built-in speakers. Success means five continuous minutes with no audible crackles, a 15–25 ms receiver buffer, and roughly 40–60 ms total latency. Stop after the minimal viability test and report measurements before adding UI, packaging, or UDP.</textarea>
+Compile and test directly on this MacBook's built-in speakers. Success means five continuous minutes with no audible crackles, no sustained packet backlog, a 15–25 ms receiver buffer, and roughly 40–60 ms total latency. Report measurements before adding UI or packaging.</textarea>
       <button id="copyPrompt">Copy Mac build prompt</button>
     </section>
 
