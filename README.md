@@ -66,11 +66,15 @@ physical acoustic delay.
   JSON such as `{"port": 54321}` every few seconds. Subscriptions expire after
   10 seconds. UDP uses a bounded skip-to-live queue so slow network sends never
   block the Windows audio packetizer.
+- If the packetizer falls more than 80 ms behind its clock, it keeps the newest
+  captured audio, resets its schedule, and resumes from there instead of
+  sending a stale burst.
 - The browser receiver continues to use `GET /ws` as a diagnostic and fallback
   path. UDP and WebSocket carry the same `LAT1` packet format.
 - `GET /status` exposes sender-side diagnostics including captured and
   consumed frames, gap-filled frames, capture-queue depth, dropped frames,
-  sender underflows, UDP queue drops, UDP packets sent, and UDP send errors.
+  sender underflows, stale schedule resets and skipped packets, UDP queue drops,
+  UDP packets sent, and UDP send errors.
   This distinguishes Windows capture trouble from actual network packet loss.
 - The sender is intentionally LAN-only and unencrypted. Stop it when finished,
   and do not expose port 8787 to the public internet.

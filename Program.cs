@@ -199,6 +199,8 @@ namespace LanAudioTest
                                         captureFramesConsumed = sender.CaptureFramesConsumed,
                                         gapFilledFrames = sender.GapFilledFrames,
                                         senderUnderflows = sender.SenderUnderflows,
+                                        staleScheduleResets = sender.StaleScheduleResets,
+                                        staleSchedulePackets = sender.StaleSchedulePackets,
                                         captureQueueMs = sender.CaptureQueueMs,
                                         targetCaptureQueueMs = sender.TargetCaptureQueueMs,
                                         captureDroppedFrames = sender.CaptureDroppedFrames,
@@ -483,7 +485,7 @@ namespace LanAudioTest
         private const int PacketMilliseconds = PacketFrames * 1000 / SampleRate;
         private const int HeaderBytes = 24;
         private const uint Magic = 0x3154414C; // "LAT1" in little endian
-        private const int ScheduleResetMilliseconds = 100;
+        private const int MaximumScheduleLagMilliseconds = 80;
 
         private readonly LowLatencyLoopbackCapture capture;
         private readonly AudioHub hub;
@@ -503,6 +505,8 @@ namespace LanAudioTest
         private long captureFramesConsumed;
         private long gapFilledFrames;
         private long senderUnderflows;
+        private long staleScheduleResets;
+        private long staleSchedulePackets;
         private bool started;
 
         public AudioSender(
@@ -539,6 +543,10 @@ namespace LanAudioTest
         public long GapFilledFrames => Interlocked.Read(ref gapFilledFrames);
 
         public long SenderUnderflows => Interlocked.Read(ref senderUnderflows);
+
+        public long StaleScheduleResets => Interlocked.Read(ref staleScheduleResets);
+
+        public long StaleSchedulePackets => Interlocked.Read(ref staleSchedulePackets);
 
         public double CaptureQueueMs =>
             captureBuffer.AvailableFrames * 1000.0 / SampleRate;
@@ -624,7 +632,7 @@ namespace LanAudioTest
             var pcm = new short[PacketFrames * Channels];
             long frequency = Stopwatch.Frequency;
             long packetTicks = frequency * PacketFrames / SampleRate;
-            long resetTicks = frequency * ScheduleResetMilliseconds / 1000;
+            long resetTicks = frequency * MaximumScheduleLagMilliseconds / 1000;
             long clockBaseTicks = Stopwatch.GetTimestamp();
             double clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long nextPacketTicks = clockBaseTicks;
@@ -643,8 +651,14 @@ namespace LanAudioTest
                     long nowTicks = Stopwatch.GetTimestamp();
                     if (nowTicks - nextPacketTicks > resetTicks)
                     {
-                        captureBuffer.Clear();
-                        primed = false;
+                        long skippedPackets = Math.Min(
+                            uint.MaxValue,
+                            (nowTicks - nextPacketTicks) / packetTicks);
+                        captureBuffer.TrimToNewest(targetCaptureFrames);
+                        primed = captureBuffer.AvailableFrames >= targetCaptureFrames;
+                        Interlocked.Increment(ref staleScheduleResets);
+                        Interlocked.Add(ref staleSchedulePackets, skippedPackets);
+                        sequence = unchecked(sequence + (uint)skippedPackets);
                         nowTicks = Stopwatch.GetTimestamp();
                         nextPacketTicks = nowTicks;
                         clockBaseTicks = nowTicks;
@@ -933,6 +947,17 @@ namespace LanAudioTest
                 readFrame = (readFrame + inputFrames) % capacityFrames;
                 availableFrames -= inputFrames;
                 return true;
+            }
+        }
+
+        public void TrimToNewest(int frames)
+        {
+            lock (sync)
+            {
+                int dropped = Math.Max(0, availableFrames - frames);
+                readFrame = (readFrame + dropped) % capacityFrames;
+                availableFrames -= dropped;
+                Interlocked.Add(ref droppedFrames, dropped);
             }
         }
 

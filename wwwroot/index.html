@@ -82,7 +82,7 @@ Each UDP datagram (and each WebSocket fallback message) contains:
 - Offset 23: UInt8 format (1 = signed Int16 little-endian)
 - Offset 24 onward: interleaved stereo PCM
 
-Start with an adjustable 20 ms receiver buffer and expose a CLI flag covering 10–40 ms. Handle PC/Mac clock drift with gentle rate correction or occasional controlled sample adjustment rather than periodic large buffer flushes. Keep network and audio queues bounded. If queued audio grows beyond the useful target, discard stale packets and re-prime close to the target instead of playing old audio late. Log estimated end-to-end latency, queued milliseconds, underruns, missing sequence numbers, packet-arrival jitter, skip-to-live events, and test duration every two seconds.
+Start with an adjustable 40 ms receiver buffer and expose a CLI flag covering 10–100 ms. Reorder packets within a short window and conceal one- or two-packet gaps. Absorb ordinary bursts above the target, catch up gradually, and reserve skip-to-live for a hard latency ceiling. Crossfade a skip and fade underrun recovery so neither path joins unrelated waveforms abruptly. Keep PC/Mac clock correction separate from packet-loss and backlog recovery. Log estimated end-to-end latency, queued milliseconds, underruns, missing and concealed packets, packet-arrival jitter, skip-to-live events, and test duration every two seconds.
 
 Useful HTTP endpoints on the same server:
 - GET /clock returns Windows Unix time in milliseconds
@@ -90,7 +90,7 @@ Useful HTTP endpoints on the same server:
 - POST /telemetry accepts the existing telemetry fields if useful
 - GET /status reports sender underflows plus UDP queue/send counters
 
-Compile and test directly on this MacBook's built-in speakers. Success means five continuous minutes with no audible crackles, no sustained packet backlog, a 15–25 ms receiver buffer, and roughly 40–60 ms total latency. Report measurements before adding UI or packaging.</textarea>
+Compile and test directly on this MacBook's built-in speakers. Success means five continuous minutes with no audible crackles, no sustained packet backlog, a 40 ms receiver target, and roughly 50–70 ms total latency. Report measurements before adding UI or packaging.</textarea>
       <button id="copyPrompt">Copy Mac build prompt</button>
     </section>
 
