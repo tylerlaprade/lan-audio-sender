@@ -13,7 +13,8 @@ diagnostics, and fallback use.
 
 1. Put the Windows PC and MacBook on the same normal home network. Avoid a
    guest Wi-Fi network or a VPN that blocks local-network traffic.
-2. Double-click `Start-LAN-Audio-Test.cmd` on Windows.
+2. Double-click `Start-LAN-Audio-Test.cmd` on Windows. The launcher performs
+   an incremental Release build from this Git checkout, then runs that build.
 3. If Windows Firewall asks, allow access on **Private networks** only.
 4. The Windows window prints a URL such as `http://192.168.1.20:8787`.
    Open that URL in Safari or Chrome on the MacBook.
@@ -27,6 +28,11 @@ diagnostics, and fallback use.
 Press Ctrl+C in the Windows window to stop the sender. The launcher keeps its
 original `Start-LAN-Audio-Test.cmd` filename so existing shortcuts continue to
 work; the application itself is named **LAN Audio Sender**.
+
+The desktop shortcut should point to the launcher in this Git checkout, not to
+a separately copied publish directory. After a pull, the next launch therefore
+builds and runs the newly checked-out source. If the checkout does not build,
+the launcher stops with an error instead of silently running an older binary.
 
 The launcher requests a 10 ms WASAPI capture buffer and independently keeps a
 30 ms Windows send queue. These are deliberately separate settings:
