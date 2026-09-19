@@ -45,6 +45,13 @@ The launcher requests a 10 ms WASAPI capture buffer and independently keeps a
 If `senderUnderflows` increases during normal use, raise `--send-queue-ms` in
 5 ms steps. A 40 ms send queue remains the conservative fallback for this PC.
 
+`/status` also reports `packetizerLateWakeups` and `packetizerMaxLateMs`, which
+count the times the 5 ms packet clock woke more than 10 ms late, and the .NET
+`gcGen0`, `gcGen1`, and `gcGen2` collection counts. If both climb together, the
+whole process is stalling, not the audio path alone. UDP packets go out on the
+packet clock directly, so a late wakeup sends a burst instead of dropping
+packets.
+
 ## Interpret the result
 
 - **Promising:** about 65 ms or less, no missing packets, and League feels

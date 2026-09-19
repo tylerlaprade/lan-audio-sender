@@ -205,8 +205,11 @@ namespace LanAudioTest
                                         targetCaptureQueueMs = sender.TargetCaptureQueueMs,
                                         captureDroppedFrames = sender.CaptureDroppedFrames,
                                         captureMmcssActive = AudioThreadScheduling.IsActive,
-                                        udpQueuedPackets = udp.QueuedPackets,
-                                        udpQueueDrops = udp.QueueDrops,
+                                        packetizerLateWakeups = sender.PacketizerLateWakeups,
+                                        packetizerMaxLateMs = sender.PacketizerMaxLateMs,
+                                        gcGen0 = GC.CollectionCount(0),
+                                        gcGen1 = GC.CollectionCount(1),
+                                        gcGen2 = GC.CollectionCount(2),
                                         udpPacketsSent = udp.PacketsSent,
                                         udpSendErrors = udp.SendErrors,
                                         telemetry = telemetry.Latest
@@ -486,6 +489,7 @@ namespace LanAudioTest
         private const int HeaderBytes = 24;
         private const uint Magic = 0x3154414C; // "LAT1" in little endian
         private const int MaximumScheduleLagMilliseconds = 80;
+        private const int LateWakeupMilliseconds = 10;
 
         private readonly LowLatencyLoopbackCapture capture;
         private readonly AudioHub hub;
@@ -507,6 +511,8 @@ namespace LanAudioTest
         private long senderUnderflows;
         private long staleScheduleResets;
         private long staleSchedulePackets;
+        private long packetizerLateWakeups;
+        private long packetizerMaxLateTicks;
         private bool started;
 
         public AudioSender(
@@ -547,6 +553,11 @@ namespace LanAudioTest
         public long StaleScheduleResets => Interlocked.Read(ref staleScheduleResets);
 
         public long StaleSchedulePackets => Interlocked.Read(ref staleSchedulePackets);
+
+        public long PacketizerLateWakeups => Interlocked.Read(ref packetizerLateWakeups);
+
+        public double PacketizerMaxLateMs =>
+            Interlocked.Read(ref packetizerMaxLateTicks) * 1000.0 / Stopwatch.Frequency;
 
         public double CaptureQueueMs =>
             captureBuffer.AvailableFrames * 1000.0 / SampleRate;
@@ -633,6 +644,7 @@ namespace LanAudioTest
             long frequency = Stopwatch.Frequency;
             long packetTicks = frequency * PacketFrames / SampleRate;
             long resetTicks = frequency * MaximumScheduleLagMilliseconds / 1000;
+            long lateTicks = frequency * LateWakeupMilliseconds / 1000;
             long clockBaseTicks = Stopwatch.GetTimestamp();
             double clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long nextPacketTicks = clockBaseTicks;
@@ -649,7 +661,17 @@ namespace LanAudioTest
                     }
 
                     long nowTicks = Stopwatch.GetTimestamp();
-                    if (nowTicks - nextPacketTicks > resetTicks)
+                    long lagTicks = nowTicks - nextPacketTicks;
+                    if (lagTicks > lateTicks)
+                    {
+                        Interlocked.Increment(ref packetizerLateWakeups);
+                        if (lagTicks > Interlocked.Read(ref packetizerMaxLateTicks))
+                        {
+                            Interlocked.Exchange(ref packetizerMaxLateTicks, lagTicks);
+                        }
+                    }
+
+                    if (lagTicks > resetTicks)
                     {
                         long skippedPackets = Math.Min(
                             uint.MaxValue,
@@ -979,18 +1001,11 @@ namespace LanAudioTest
     internal sealed class UdpRoster : IDisposable
     {
         private const int MaxSubscribers = 8;
-        private const int MaxQueuedPackets = 4;
         private readonly ConcurrentDictionary<string, Subscriber> subscribers =
             new ConcurrentDictionary<string, Subscriber>();
-        private readonly object queueGate = new object();
-        private readonly Queue<byte[]> sendQueue = new Queue<byte[]>();
-        private readonly AutoResetEvent sendSignal = new AutoResetEvent(false);
         private readonly Socket socket;
-        private readonly Thread sendThread;
-        private long queueDrops;
         private long packetsSent;
         private long sendErrors;
-        private bool stopping;
 
         public UdpRoster()
         {
@@ -999,29 +1014,9 @@ namespace LanAudioTest
                 DualMode = true,
                 Blocking = false
             };
-            sendThread = new Thread(SendLoop)
-            {
-                IsBackground = true,
-                Name = "LAN audio UDP sender",
-                Priority = ThreadPriority.AboveNormal
-            };
-            sendThread.Start();
         }
 
         public int Count => subscribers.Count;
-
-        public int QueuedPackets
-        {
-            get
-            {
-                lock (queueGate)
-                {
-                    return sendQueue.Count;
-                }
-            }
-        }
-
-        public long QueueDrops => Interlocked.Read(ref queueDrops);
 
         public long PacketsSent => Interlocked.Read(ref packetsSent);
 
@@ -1054,66 +1049,6 @@ namespace LanAudioTest
 
         public void Publish(byte[] packet)
         {
-            if (subscribers.IsEmpty)
-            {
-                return;
-            }
-
-            lock (queueGate)
-            {
-                if (stopping)
-                {
-                    return;
-                }
-
-                if (sendQueue.Count >= MaxQueuedPackets)
-                {
-                    sendQueue.Dequeue();
-                    Interlocked.Increment(ref queueDrops);
-                }
-
-                sendQueue.Enqueue(packet);
-            }
-            sendSignal.Set();
-        }
-
-        private void SendLoop()
-        {
-            AudioThreadScheduling.EnterProAudioThread();
-            try
-            {
-                while (true)
-                {
-                    byte[]? packet = null;
-                    lock (queueGate)
-                    {
-                        if (sendQueue.Count > 0)
-                        {
-                            packet = sendQueue.Dequeue();
-                        }
-                        else if (stopping)
-                        {
-                            return;
-                        }
-                    }
-
-                    if (packet == null)
-                    {
-                        sendSignal.WaitOne();
-                        continue;
-                    }
-
-                    SendPacket(packet);
-                }
-            }
-            finally
-            {
-                AudioThreadScheduling.ExitProAudioThread();
-            }
-        }
-
-        private void SendPacket(byte[] packet)
-        {
             long now = Stopwatch.GetTimestamp();
             long ttl = Stopwatch.Frequency * 10;
             foreach (KeyValuePair<string, Subscriber> pair in subscribers)
@@ -1142,18 +1077,7 @@ namespace LanAudioTest
 
         public void Dispose()
         {
-            lock (queueGate)
-            {
-                stopping = true;
-                sendQueue.Clear();
-            }
-            sendSignal.Set();
-            if (!sendThread.Join(2000))
-            {
-                Console.Error.WriteLine("UDP sender did not stop within two seconds.");
-            }
             socket.Dispose();
-            sendSignal.Dispose();
         }
 
         private sealed class Subscriber
