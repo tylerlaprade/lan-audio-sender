@@ -50,7 +50,9 @@ count the times the 5 ms packet clock woke more than 10 ms late, and the .NET
 `gcGen0`, `gcGen1`, and `gcGen2` collection counts. If both climb together, the
 whole process is stalling, not the audio path alone. UDP packets go out on the
 packet clock directly, so a late wakeup sends a burst instead of dropping
-packets.
+packets. The packet clock asks Windows for 1 ms timer resolution while the
+sender runs; without it every wait rounds up to the default 15.6 ms tick and a
+third of all packets leave more than 10 ms late.
 
 ## Interpret the result
 

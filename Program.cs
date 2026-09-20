@@ -480,6 +480,27 @@ namespace LanAudioTest
         }
     }
 
+    internal static class TimerResolution
+    {
+        private const uint Milliseconds = 1;
+
+        public static void Request()
+        {
+            timeBeginPeriod(Milliseconds);
+        }
+
+        public static void Release()
+        {
+            timeEndPeriod(Milliseconds);
+        }
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint milliseconds);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint milliseconds);
+    }
+
     internal sealed class AudioSender : IDisposable
     {
         private const int SampleRate = 48000;
@@ -640,6 +661,7 @@ namespace LanAudioTest
         private void PacketizerLoop()
         {
             AudioThreadScheduling.EnterProAudioThread();
+            TimerResolution.Request();
             var pcm = new short[PacketFrames * Channels];
             long frequency = Stopwatch.Frequency;
             long packetTicks = frequency * PacketFrames / SampleRate;
@@ -761,6 +783,7 @@ namespace LanAudioTest
             }
             finally
             {
+                TimerResolution.Release();
                 AudioThreadScheduling.ExitProAudioThread();
             }
         }
@@ -776,10 +799,13 @@ namespace LanAudioTest
                 }
 
                 double remainingMs = remainingTicks * 1000.0 / Stopwatch.Frequency;
-                int waitMs = remainingMs > 2.0
-                    ? Math.Max(1, (int)Math.Floor(remainingMs) - 1)
-                    : 1;
-                if (packetizerStop.Wait(waitMs))
+                if (remainingMs < 1.0)
+                {
+                    Thread.Yield();
+                    continue;
+                }
+
+                if (packetizerStop.Wait((int)Math.Floor(remainingMs - 1.0)))
                 {
                     return false;
                 }
