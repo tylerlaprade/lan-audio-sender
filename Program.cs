@@ -511,6 +511,8 @@ namespace LanAudioTest
         private const uint Magic = 0x3154414C; // "LAT1" in little endian
         private const int MaximumScheduleLagMilliseconds = 80;
         private const int LateWakeupMilliseconds = 10;
+        private const double QueueErrorSmoothing = 0.02;
+        private const int DriftDeadbandFrames = PacketFrames;
 
         private readonly LowLatencyLoopbackCapture capture;
         private readonly AudioHub hub;
@@ -534,6 +536,7 @@ namespace LanAudioTest
         private long staleSchedulePackets;
         private long packetizerLateWakeups;
         private long packetizerMaxLateTicks;
+        private double smoothedQueueError;
         private bool started;
 
         public AudioSender(
@@ -734,17 +737,17 @@ namespace LanAudioTest
                     if (!primed && availableFrames >= targetCaptureFrames)
                     {
                         primed = true;
+                        smoothedQueueError = 0;
                     }
 
                     if (primed)
                     {
-                        int queueError = availableFrames - targetCaptureFrames;
-                        int driftAdjustment = Math.Max(
-                            -5,
-                            Math.Min(
-                                5,
-                                (int)Math.Round(
-                                    queueError / (PacketFrames / 2.0))));
+                        smoothedQueueError +=
+                            (availableFrames - targetCaptureFrames - smoothedQueueError)
+                            * QueueErrorSmoothing;
+                        int driftAdjustment = Math.Abs(smoothedQueueError) < DriftDeadbandFrames
+                            ? 0
+                            : Math.Sign(smoothedQueueError);
                         int inputFrames = PacketFrames + driftAdjustment;
 
                         if (!captureBuffer.TryReadResampled(pcm, PacketFrames, inputFrames))
