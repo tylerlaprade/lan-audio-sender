@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -239,21 +240,22 @@ namespace LanAudioTest
                 })
                 .Build();
 
+            ConsoleStyle style = ConsoleStyle.Output;
             Console.WriteLine();
-            Console.WriteLine("LAN Audio Sender");
-            Console.WriteLine("------------------------");
-            Console.WriteLine($"Capturing: {output.FriendlyName}");
-            Console.WriteLine($"Format:    48,000 Hz stereo PCM");
-            Console.WriteLine($"Capture:   {captureBufferMs} ms requested WASAPI buffer");
-            Console.WriteLine($"Queue:     {sender.TargetCaptureQueueMs:0} ms send queue");
+            Console.WriteLine(style.Paint("LAN Audio Sender", Tone.Heading));
+            Console.WriteLine(style.Paint("------------------------", Tone.Label));
+            Console.WriteLine($"{style.Paint("Capturing:", Tone.Label)} {output.FriendlyName}");
+            Console.WriteLine($"{style.Paint("Format:", Tone.Label)}    48,000 Hz stereo PCM");
+            Console.WriteLine($"{style.Paint("Capture:", Tone.Label)}   {captureBufferMs} ms requested WASAPI buffer");
+            Console.WriteLine($"{style.Paint("Queue:", Tone.Label)}     {sender.TargetCaptureQueueMs:0} ms send queue");
             Console.WriteLine();
             Console.WriteLine("Open one of these URLs on the MacBook:");
             foreach (IPAddress address in GetLanAddresses())
             {
-                Console.WriteLine($"  http://{address}:{port}");
+                Console.WriteLine($"  {style.Paint($"http://{address}:{port}", Tone.Link)}");
             }
             Console.WriteLine();
-            Console.WriteLine("Keep this window open. Press Ctrl+C to stop.");
+            Console.WriteLine(style.Paint("Keep this window open. Press Ctrl+C to stop.", Tone.Label));
 
             try
             {
@@ -409,6 +411,7 @@ namespace LanAudioTest
         private readonly Queue<TelemetryReport> history =
             new Queue<TelemetryReport>();
         private TelemetryReport? latest;
+        private TelemetryReport? lastLogged;
         private long lastLogUnixMs;
 
         public static JsonSerializerOptions JsonOptions { get; } =
@@ -447,6 +450,7 @@ namespace LanAudioTest
             report.RemoteAddress = remoteAddress;
 
             bool shouldLog;
+            TelemetryReport? previousLogged = null;
             lock (gate)
             {
                 latest = report;
@@ -460,23 +464,51 @@ namespace LanAudioTest
                 if (shouldLog)
                 {
                     lastLogUnixMs = now;
+                    previousLogged = lastLogged;
+                    lastLogged = report;
                 }
             }
 
             if (shouldLog)
             {
-                Console.WriteLine(
-                    $"Telemetry {remoteAddress}: " +
-                    $"{report.EstimatedLatencyMs:F0} ms delay, " +
-                    $"{report.SafetyBufferMs:F0} ms safety, " +
-                    $"{report.CrackleEvents} crackles, " +
-                    $"{report.NetworkLosses} losses, " +
-                    $"{report.QueuedAudioMs:F1} ms queued, " +
-                    $"{report.BrowserOverheadMs:F1} ms browser, " +
-                    $"{report.PacketsReceived} packets, " +
-                    $"{report.TestDurationSeconds:F0}s tested, " +
-                    $"tone={report.TonePlaying}, status={report.Status}");
+                Console.WriteLine(Describe(report, previousLogged));
             }
+        }
+
+        private static string Describe(TelemetryReport report, TelemetryReport? previous)
+        {
+            ConsoleStyle style = ConsoleStyle.Output;
+
+            string Labeled(string value, string label)
+            {
+                return $"{value} {style.Paint(label, Tone.Label)}";
+            }
+
+            string ProblemCount(long count, long previousCount, string label)
+            {
+                string value = count.ToString(CultureInfo.CurrentCulture);
+                return Labeled(count > previousCount ? style.Paint(value, Tone.Warning) : value, label);
+            }
+
+            string Setting(string name, object value)
+            {
+                return $"{style.Paint($"{name}=", Tone.Label)}{value}";
+            }
+
+            string[] measurements =
+            {
+                Labeled($"{report.EstimatedLatencyMs:F0} ms", "delay"),
+                Labeled($"{report.SafetyBufferMs:F0} ms", "safety"),
+                ProblemCount(report.CrackleEvents, previous?.CrackleEvents ?? 0, "crackles"),
+                ProblemCount(report.NetworkLosses, previous?.NetworkLosses ?? 0, "losses"),
+                Labeled($"{report.QueuedAudioMs:F1} ms", "queued"),
+                Labeled($"{report.BrowserOverheadMs:F1} ms", "browser"),
+                Labeled($"{report.PacketsReceived}", "packets"),
+                Labeled($"{report.TestDurationSeconds:F0}s", "tested"),
+                Setting("tone", report.TonePlaying),
+                Setting("status", report.Status)
+            };
+            return $"{style.Paint($"Telemetry {report.RemoteAddress}:", Tone.Label)} {string.Join(", ", measurements)}";
         }
     }
 
@@ -499,6 +531,77 @@ namespace LanAudioTest
 
         [DllImport("winmm.dll")]
         private static extern uint timeEndPeriod(uint milliseconds);
+    }
+
+    internal enum Tone
+    {
+        Good,
+        Warning,
+        Failure,
+        Label,
+        Heading,
+        Link
+    }
+
+    internal sealed class ConsoleStyle
+    {
+        private const int StandardOutputHandle = -11;
+        private const int StandardErrorHandle = -12;
+        private const uint EnableVirtualTerminalProcessing = 0x0004;
+
+        private readonly bool colorsEnabled;
+
+        private ConsoleStyle(bool colorsEnabled)
+        {
+            this.colorsEnabled = colorsEnabled;
+        }
+
+        public static ConsoleStyle Output { get; } = ForHandle(StandardOutputHandle);
+
+        public static ConsoleStyle Error { get; } = ForHandle(StandardErrorHandle);
+
+        public string Paint(string text, Tone tone)
+        {
+            return colorsEnabled ? $"\u001b[{SelectGraphicRendition(tone)}m{text}\u001b[0m" : text;
+        }
+
+        private static string SelectGraphicRendition(Tone tone)
+        {
+            return tone switch
+            {
+                Tone.Good => "32",
+                Tone.Warning => "33",
+                Tone.Failure => "31",
+                Tone.Label => "2",
+                Tone.Heading => "1",
+                Tone.Link => "36",
+                _ => throw new ArgumentOutOfRangeException(nameof(tone), tone, null)
+            };
+        }
+
+        private static ConsoleStyle ForHandle(int standardHandle)
+        {
+            bool noColor = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
+            return new ConsoleStyle(!noColor && TryEnableVirtualTerminal(GetStdHandle(standardHandle)));
+        }
+
+        private static bool TryEnableVirtualTerminal(IntPtr handle)
+        {
+            return GetConsoleMode(handle, out uint mode) &&
+                SetConsoleMode(handle, mode | EnableVirtualTerminalProcessing);
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern IntPtr GetStdHandle(int standardHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern bool SetConsoleMode(IntPtr handle, uint mode);
     }
 
     internal sealed class AudioSender : IDisposable
@@ -620,7 +723,7 @@ namespace LanAudioTest
             packetizerStop.Set();
             if (packetizerThread != null && !packetizerThread.Join(2000))
             {
-                Console.Error.WriteLine("Audio packetizer did not stop within two seconds.");
+                Console.Error.WriteLine(ConsoleStyle.Error.Paint("Audio packetizer did not stop within two seconds.", Tone.Failure));
             }
             packetizerThread = null;
             capture.StopRecording();
@@ -782,7 +885,7 @@ namespace LanAudioTest
             }
             catch (Exception exception)
             {
-                Console.Error.WriteLine($"Audio packetizer stopped: {exception.Message}");
+                Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Audio packetizer stopped: {exception.Message}", Tone.Failure));
             }
             finally
             {
@@ -845,10 +948,10 @@ namespace LanAudioTest
         private void OnVolumeNotification(AudioVolumeNotificationData data)
         {
             UpdateEndpointGain(data.Muted);
+            ConsoleStyle style = ConsoleStyle.Output;
             Console.WriteLine(
-                data.Muted
-                    ? "Windows volume: muted"
-                    : $"Windows volume: {data.MasterVolume:P0}");
+                $"{style.Paint("Windows volume:", Tone.Label)} " +
+                (data.Muted ? style.Paint("muted", Tone.Warning) : $"{data.MasterVolume:P0}"));
         }
 
         private void UpdateEndpointGain(bool muted)
@@ -863,7 +966,7 @@ namespace LanAudioTest
             AudioThreadScheduling.ExitProAudioThread();
             if (args.Exception != null)
             {
-                Console.Error.WriteLine($"Audio capture stopped: {args.Exception.Message}");
+                Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Audio capture stopped: {args.Exception.Message}", Tone.Failure));
             }
         }
 
@@ -1070,7 +1173,7 @@ namespace LanAudioTest
 
                 if (subscribers.TryAdd(key, new Subscriber(endPoint)))
                 {
-                    Console.WriteLine($"UDP receiver {endPoint} ({subscribers.Count} total).");
+                    Console.WriteLine(ConsoleStyle.Output.Paint($"UDP receiver {endPoint} ({subscribers.Count} total).", Tone.Good));
                     return true;
                 }
             }
@@ -1086,8 +1189,9 @@ namespace LanAudioTest
                 {
                     if (subscribers.TryRemove(pair.Key, out _))
                     {
-                        Console.WriteLine(
-                            $"UDP receiver timed out {pair.Value.EndPoint} ({subscribers.Count} total).");
+                        Console.WriteLine(ConsoleStyle.Output.Paint(
+                            $"UDP receiver timed out {pair.Value.EndPoint} ({subscribers.Count} total).",
+                            Tone.Warning));
                     }
                     continue;
                 }
@@ -1149,7 +1253,7 @@ namespace LanAudioTest
         {
             var client = new Client(socket);
             clients[client.Id] = client;
-            Console.WriteLine($"Receiver connected ({clients.Count} total).");
+            Console.WriteLine(ConsoleStyle.Output.Paint($"Receiver connected ({clients.Count} total).", Tone.Good));
 
             try
             {
@@ -1182,7 +1286,7 @@ namespace LanAudioTest
                     }
                 }
 
-                Console.WriteLine($"Receiver disconnected ({clients.Count} total).");
+                Console.WriteLine(ConsoleStyle.Output.Paint($"Receiver disconnected ({clients.Count} total).", Tone.Warning));
             }
         }
 
@@ -1309,7 +1413,7 @@ namespace LanAudioTest
             }
             catch (Exception exception)
             {
-                Console.Error.WriteLine($"Test tone failed: {exception.Message}");
+                Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Test tone failed: {exception.Message}", Tone.Failure));
             }
             finally
             {
