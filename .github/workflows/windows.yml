@@ -32,6 +32,18 @@ jobs:
       - name: Install a virtual sound card
         uses: LABSN/sound-ci-helpers@v1.0.5
 
+      - name: Turn up the virtual sound card
+        run: |
+          $packages = Join-Path $env:USERPROFILE '.nuget\packages'
+          Get-ChildItem "$packages\naudio.core\*\lib\netstandard2.0\NAudio.Core.dll", "$packages\naudio.wasapi\*\lib\netstandard2.0\NAudio.Wasapi.dll" |
+            ForEach-Object { Add-Type -Path $_.FullName }
+          $output = [NAudio.CoreAudioApi.MMDeviceEnumerator]::new().GetDefaultAudioEndpoint('Render', 'Multimedia')
+          $volume = $output.AudioEndpointVolume
+          Write-Host "$($output.FriendlyName) starts at $([Math]::Round($volume.MasterVolumeLevelScalar * 100))% volume, muted: $($volume.Mute)."
+          $volume.Mute = $false
+          $volume.MasterVolumeLevelScalar = 1
+          Write-Host "$($output.FriendlyName) is now at $([Math]::Round($volume.MasterVolumeLevelScalar * 100))% volume, muted: $($volume.Mute)."
+
       - name: Smoke-test the exe
         run: ./.github/smoke-test.ps1 -Executable publish/LanAudioTest.exe -ReceiverPageSource wwwroot
 
