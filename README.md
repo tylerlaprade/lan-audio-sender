@@ -95,3 +95,7 @@ physical acoustic delay.
   and do not expose port 8787 to the public internet.
 - If the page cannot connect, confirm both devices are on the same non-guest
   network and that Windows Firewall allowed the program on Private networks.
+
+## License
+
+Licensed under [GPL-3.0-only](LICENSE). NAudio and the other bundled components keep their own licenses, listed in `THIRD-PARTY-NOTICES.txt`.
