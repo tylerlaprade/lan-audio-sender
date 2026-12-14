@@ -22,8 +22,9 @@ jobs:
       - name: Show the .NET SDK
         run: dotnet --version
 
+      # Current SDKs leave native libraries out of a .NET Core 3.1 bundle, and the 3.1 host then cannot start.
       - name: Publish the single-file exe
-        run: dotnet publish LanAudioTest.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output publish
+        run: dotnet publish LanAudioTest.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output publish
 
       - name: List the publish folder
         run: Get-ChildItem publish | Format-Table Name, Length
