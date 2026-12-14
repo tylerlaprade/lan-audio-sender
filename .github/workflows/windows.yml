@@ -43,6 +43,19 @@ jobs:
           $volume.Mute = $false
           $volume.MasterVolumeLevelScalar = 1
           Write-Host "$($output.FriendlyName) is now at $([Math]::Round($volume.MasterVolumeLevelScalar * 100))% volume, muted: $($volume.Mute)."
+          Write-Host "Mix format: $($output.AudioClient.MixFormat)"
+          $signal = [NAudio.Wave.SampleProviders.SignalGenerator]::new(48000, 2)
+          $signal.Frequency = 880
+          $signal.Gain = 0.16
+          $player = [NAudio.Wave.WasapiOut]::new($output, [NAudio.CoreAudioApi.AudioClientShareMode]::Shared, $true, 20)
+          $player.Init([NAudio.Wave.SampleProviders.SampleToWaveProvider]::new($signal))
+          $player.Play()
+          foreach ($reading in 1..5) {
+            Start-Sleep -Milliseconds 400
+            Write-Host "PowerShell tone: playback state $($player.PlaybackState), output meter peak $($output.AudioMeterInformation.MasterPeakValue)"
+          }
+          $player.Stop()
+          $player.Dispose()
 
       - name: Smoke-test the exe
         run: ./.github/smoke-test.ps1 -Executable publish/LanAudioTest.exe -ReceiverPageSource wwwroot

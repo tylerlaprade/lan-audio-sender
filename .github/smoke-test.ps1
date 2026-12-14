@@ -128,6 +128,14 @@ try {
     $statusBeforeTone = Get-Status
     Write-Host "Before the test tone: captureFrames $($statusBeforeTone.captureFrames), gapFilledFrames $($statusBeforeTone.gapFilledFrames), packets $($statusBeforeTone.packets)."
     $null = Invoke-WebRequest -Method Post -Uri "$pageUrl/tone/start" -TimeoutSec 5
+    $packages = Join-Path $env:USERPROFILE '.nuget\packages'
+    Get-ChildItem "$packages\naudio.core\*\lib\netstandard2.0\NAudio.Core.dll", "$packages\naudio.wasapi\*\lib\netstandard2.0\NAudio.Wasapi.dll" |
+        ForEach-Object { Add-Type -Path $_.FullName }
+    $meter = [NAudio.CoreAudioApi.MMDeviceEnumerator]::new().GetDefaultAudioEndpoint('Render', 'Multimedia').AudioMeterInformation
+    foreach ($reading in 1..5) {
+        Start-Sleep -Milliseconds 400
+        Write-Host "Sender tone: output meter peak $($meter.MasterPeakValue)"
+    }
     $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
     $peak = 0
     $packets = 0
