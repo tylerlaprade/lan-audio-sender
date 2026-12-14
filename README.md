@@ -118,10 +118,15 @@ Pushing a version tag such as `v1.1.0` runs the Windows build workflow in
 `.github/workflows/windows.yml` on a GitHub-hosted Windows runner. It publishes
 the self-contained single-file `LanAudioTest.exe`, installs a virtual sound
 card, and runs `.github/smoke-test.ps1`. The smoke test starts the exe with no
-arguments from an empty folder, checks that it serves the receiver page
-byte for byte, `/status`, and audio packets on `/ws`, plays the test tone, and
-checks that loopback capture picks it up and UDP delivers it. Only after that
-passes does the workflow attach `LAN-Audio-Sender-windows-x64.zip` (the exe,
+arguments from an empty folder and checks that it serves the receiver page
+byte for byte, `/status`, and audio packets on `/ws`. It then plays the test
+tone and checks that the tone shows on the output's meter, that loopback
+capture delivers audio at the full 48 kHz rate, and that UDP delivers packets
+at the full 5 ms rate. Loopback capture on GitHub's Windows runners records
+only silence, even while the meter shows the tone, so the smoke test cannot
+prove that captured sound reaches a receiver; it reports whether the packets
+carried sound without failing on silence. Only after the smoke test passes
+does the workflow attach `LAN-Audio-Sender-windows-x64.zip` (the exe,
 `Start LAN Audio Sender.cmd`, `LICENSE`, and `THIRD-PARTY-NOTICES.txt`) and the
 bare exe to the release. Pushes to `master` and pull requests run the same
 build and smoke test without releasing.

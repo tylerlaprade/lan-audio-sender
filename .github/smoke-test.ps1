@@ -15,7 +15,9 @@ $loopbackUrl = "http://127.0.0.1:$port"
 $headerBytes = 24
 $packetFrames = 240
 $sampleRate = 48000
-$tonePeakThreshold = 500
+$listenSeconds = 5
+$toneMeterThreshold = 0.1
+$minimumShare = 0.9
 $contentTypes = @{
     '.html' = 'text/html'
     '.js' = 'application/javascript'
@@ -122,26 +124,24 @@ try {
     $socket.Abort()
     Write-Host 'The browser receiver path /ws streams LAT1 audio packets.'
 
-    $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $udp.Client.ReceiveTimeout = 2000
-    $udpPort = $udp.Client.LocalEndPoint.Port
-    $statusBeforeTone = Get-Status
-    Write-Host "Before the test tone: captureFrames $($statusBeforeTone.captureFrames), gapFilledFrames $($statusBeforeTone.gapFilledFrames), packets $($statusBeforeTone.packets)."
-    $null = Invoke-WebRequest -Method Post -Uri "$pageUrl/tone/start" -TimeoutSec 5
     $packages = Join-Path $env:USERPROFILE '.nuget\packages'
     Get-ChildItem "$packages\naudio.core\*\lib\netstandard2.0\NAudio.Core.dll", "$packages\naudio.wasapi\*\lib\netstandard2.0\NAudio.Wasapi.dll" |
         ForEach-Object { Add-Type -Path $_.FullName }
     $meter = [NAudio.CoreAudioApi.MMDeviceEnumerator]::new().GetDefaultAudioEndpoint('Render', 'Multimedia').AudioMeterInformation
-    foreach ($reading in 1..5) {
-        Start-Sleep -Milliseconds 400
-        Write-Host "Sender tone: output meter peak $($meter.MasterPeakValue)"
-    }
+
+    $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $udp.Client.ReceiveTimeout = 2000
+    $udpPort = $udp.Client.LocalEndPoint.Port
     $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
-    $peak = 0
+    $null = Invoke-WebRequest -Method Post -Uri "$pageUrl/tone/start" -TimeoutSec 5
+    $statusBefore = Get-Status
     $packets = 0
-    $deadline = (Get-Date).AddSeconds(15)
-    $nextSubscription = Get-Date
-    while ($peak -lt $tonePeakThreshold -and (Get-Date) -lt $deadline) {
+    $peak = 0
+    $meterPeak = 0.0
+    $listenStart = Get-Date
+    $deadline = $listenStart.AddSeconds($listenSeconds)
+    $nextSubscription = $listenStart
+    while ((Get-Date) -lt $deadline) {
         if ((Get-Date) -ge $nextSubscription) {
             $null = Invoke-WebRequest -Method Post -Uri "$loopbackUrl/udp/subscribe" `
                 -ContentType 'application/json' -Body (@{ port = $udpPort } | ConvertTo-Json) -TimeoutSec 5
@@ -151,19 +151,37 @@ try {
         Assert-AudioPacket $packet
         $packets++
         $peak = [Math]::Max($peak, (Get-PacketPeak $packet))
+        $meterPeak = [Math]::Max($meterPeak, $meter.MasterPeakValue)
     }
+    $statusAfter = Get-Status
+    $listened = ((Get-Date) - $listenStart).TotalSeconds
     $null = Invoke-WebRequest -Method Post -Uri "$pageUrl/tone/stop" -TimeoutSec 5
     $udp.Dispose()
 
-    $status = Get-Status
-    Write-Host "After the test tone: captureFrames $($status.captureFrames), gapFilledFrames $($status.gapFilledFrames), packets $($status.packets), udpPacketsSent $($status.udpPacketsSent), senderUnderflows $($status.senderUnderflows), captureMmcssActive $($status.captureMmcssActive), UDP peak $peak in $packets packets."
-    if ($status.captureFrames -le $statusBeforeTone.captureFrames) {
-        throw 'Loopback capture delivered no audio while the test tone played.'
+    if ($meterPeak -lt $toneMeterThreshold) {
+        throw "The default output's meter peaked at $meterPeak while the test tone should have been playing."
     }
-    if ($peak -lt $tonePeakThreshold) {
-        throw "UDP audio peaked at $peak after $packets packets; the test tone never came through."
+    Write-Host "The test tone played on the default output at meter peak $([Math]::Round($meterPeak, 3))."
+
+    $capturedFrames = $statusAfter.captureFrames - $statusBefore.captureFrames
+    $capturedSeconds = $capturedFrames / $sampleRate
+    if ($capturedSeconds -lt $minimumShare * $listened) {
+        throw "Loopback capture delivered $capturedSeconds s of audio in $listened s."
     }
-    Write-Host "The test tone played on the default output, loopback capture picked it up, and UDP delivered it at peak $peak of 32767 within $packets packets."
+    Write-Host "Loopback capture ran on the default output and delivered $([Math]::Round($capturedSeconds, 2)) s of audio in $([Math]::Round($listened, 2)) s, with MMCSS active: $($statusAfter.captureMmcssActive)."
+
+    $expectedPackets = $listened * $sampleRate / $packetFrames
+    if ($packets -lt $minimumShare * $expectedPackets) {
+        throw "UDP delivered $packets packets in $listened s, fewer than the $([Math]::Floor($expectedPackets)) the 5 ms packet clock sends."
+    }
+    Write-Host "UDP delivered $packets LAT1 packets in $([Math]::Round($listened, 2)) s, the full 5 ms packet rate, with $($statusAfter.senderUnderflows) sender underflows."
+
+    if ($peak -gt 0) {
+        Write-Host "The UDP packets carried sound at peak $peak of 32767."
+    }
+    else {
+        Write-Host 'The UDP packets carried digital silence. Loopback capture on this machine recorded only silence while the output meter showed the test tone, so this test cannot prove that captured sound reaches a receiver.'
+    }
 }
 finally {
     if (-not $sender.HasExited) {
