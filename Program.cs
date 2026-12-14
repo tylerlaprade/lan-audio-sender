@@ -19,7 +19,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -33,8 +35,8 @@ namespace LanAudioTest
         public static async Task Main(string[] args)
         {
             int port = ReadIntArgument(args, "--port", DefaultPort, 1024, 65535);
-            int captureBufferMs = ReadIntArgument(args, "--capture-buffer-ms", 20, 5, 100);
-            int sendQueueMs = ReadIntArgument(args, "--send-queue-ms", 20, 10, 100);
+            int captureBufferMs = ReadIntArgument(args, "--capture-buffer-ms", 10, 5, 100);
+            int sendQueueMs = ReadIntArgument(args, "--send-queue-ms", 30, 10, 100);
 
             using var devices = new MMDeviceEnumerator();
             using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
@@ -50,7 +52,14 @@ namespace LanAudioTest
 
             sender.Start();
 
+            var receiverPage = new EmbeddedFileProvider(
+                typeof(Program).Assembly,
+                $"{typeof(Program).Namespace}.wwwroot");
+
             var host = Host.CreateDefaultBuilder(args)
+                .ConfigureLogging(logging => logging
+                    .SetMinimumLevel(LogLevel.Warning)
+                    .AddFilter("Microsoft.Hosting.Lifetime", LogLevel.Information))
                 .ConfigureWebHostDefaults(web =>
                 {
                     web.UseKestrel(options => options.ListenAnyIP(port));
@@ -234,8 +243,8 @@ namespace LanAudioTest
                             await next();
                         });
 
-                        app.UseDefaultFiles();
-                        app.UseStaticFiles();
+                        app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = receiverPage });
+                        app.UseStaticFiles(new StaticFileOptions { FileProvider = receiverPage });
                     });
                 })
                 .Build();

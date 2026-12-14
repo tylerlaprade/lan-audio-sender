@@ -13,8 +13,12 @@ diagnostics, and fallback use.
 
 1. Put the Windows PC and MacBook on the same normal home network. Avoid a
    guest Wi-Fi network or a VPN that blocks local-network traffic.
-2. Double-click `Start-LAN-Audio-Test.cmd` on Windows. The launcher performs
-   an incremental Release build from this Git checkout, then runs that build.
+2. Download `LAN-Audio-Sender-windows-x64.zip` from the
+   [latest release](https://github.com/tylerlaprade/lan-audio-sender/releases/latest),
+   unzip it, and double-click `Start LAN Audio Sender.cmd`. Nothing needs to
+   be installed: `LanAudioTest.exe` is a single program that carries the .NET
+   runtime and the browser receiver inside it. Double-clicking
+   `LanAudioTest.exe` directly starts the sender with the same settings.
 3. If Windows Firewall asks, allow access on **Private networks** only.
 4. The Windows window prints a URL such as `http://192.168.1.20:8787`.
    Open that URL in Safari or Chrome on the MacBook.
@@ -25,7 +29,13 @@ diagnostics, and fallback use.
 7. Test attacks, abilities, and pings in League's Practice Tool for several
    minutes. What you feel during play matters more than the estimated number.
 
-Press Ctrl+C in the Windows window to stop the sender. The launcher keeps its
+Press Ctrl+C in the Windows window to stop the sender.
+
+## Run from a Git checkout
+
+On a PC with the .NET SDK, double-click `Start-LAN-Audio-Test.cmd` in this
+checkout instead of using the release. The launcher performs an incremental
+Release build from this Git checkout, then runs that build. It keeps its
 original `Start-LAN-Audio-Test.cmd` filename so existing shortcuts continue to
 work; the application itself is named **LAN Audio Sender**.
 
@@ -34,8 +44,11 @@ a separately copied publish directory. After a pull, the next launch therefore
 builds and runs the newly checked-out source. If the checkout does not build,
 the launcher stops with an error instead of silently running an older binary.
 
-The launcher requests a 10 ms WASAPI capture buffer and independently keeps a
-30 ms Windows send queue. These are deliberately separate settings:
+## Sender settings
+
+The sender requests a 10 ms WASAPI capture buffer and independently keeps a
+30 ms Windows send queue. Both launchers pass these values on the command line,
+so edit the launcher to change them. These are deliberately separate settings:
 
 - `--capture-buffer-ms` controls how often Windows is asked to deliver captured
   audio.
@@ -86,6 +99,9 @@ physical acoustic delay.
   sending a stale burst.
 - The browser receiver continues to use `GET /ws` as a diagnostic and fallback
   path. UDP and WebSocket carry the same `LAT1` packet format.
+- The browser receiver's files in `wwwroot` are compiled into the program, so
+  the sender serves them from a checkout build and from the single-file exe
+  alike, whatever folder it starts in.
 - `GET /status` exposes sender-side diagnostics including captured and
   consumed frames, gap-filled frames, capture-queue depth, dropped frames,
   sender underflows, stale schedule resets and skipped packets, UDP queue drops,
@@ -95,6 +111,20 @@ physical acoustic delay.
   and do not expose port 8787 to the public internet.
 - If the page cannot connect, confirm both devices are on the same non-guest
   network and that Windows Firewall allowed the program on Private networks.
+
+## Release builds
+
+Pushing a version tag such as `v1.1.0` runs the Windows build workflow in
+`.github/workflows/windows.yml` on a GitHub-hosted Windows runner. It publishes
+the self-contained single-file `LanAudioTest.exe`, installs a virtual sound
+card, and runs `.github/smoke-test.ps1`. The smoke test starts the exe with no
+arguments from an empty folder, checks that it serves the receiver page
+byte for byte, `/status`, and audio packets on `/ws`, plays the test tone, and
+checks that loopback capture picks it up and UDP delivers it. Only after that
+passes does the workflow attach `LAN-Audio-Sender-windows-x64.zip` (the exe,
+`Start LAN Audio Sender.cmd`, `LICENSE`, and `THIRD-PARTY-NOTICES.txt`) and the
+bare exe to the release. Pushes to `master` and pull requests run the same
+build and smoke test without releasing.
 
 ## License
 

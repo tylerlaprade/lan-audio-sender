@@ -5,16 +5,17 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <Nullable>enable</Nullable>
     <LangVersion>8.0</LangVersion>
+    <DebugType>embedded</DebugType>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
     <DefaultItemExcludes>$(DefaultItemExcludes);publish/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="README.md" CopyToPublishDirectory="PreserveNewest" />
-    <None Update="Start-LAN-Audio-Test.cmd" CopyToPublishDirectory="PreserveNewest" />
-    <None Update="THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
+    <Content Remove="wwwroot/**" />
+    <EmbeddedResource Include="wwwroot/**" />
   </ItemGroup>
 </Project>
