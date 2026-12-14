@@ -112,7 +112,7 @@ try {
 
     $socket = [Net.WebSockets.ClientWebSocket]::new()
     $timeout = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(10))
-    $socket.ConnectAsync([Uri] "ws://localhost:$port/ws", $timeout.Token).GetAwaiter().GetResult()
+    $null = $socket.ConnectAsync([Uri] "ws://localhost:$port/ws", $timeout.Token).GetAwaiter().GetResult()
     $buffer = [byte[]]::new(4096)
     $received = $socket.ReceiveAsync([ArraySegment[byte]]::new($buffer), $timeout.Token).GetAwaiter().GetResult()
     if ($received.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary) {
@@ -125,16 +125,20 @@ try {
     $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
     $udp.Client.ReceiveTimeout = 2000
     $udpPort = $udp.Client.LocalEndPoint.Port
-    $null = Invoke-WebRequest -Method Post -Uri "$loopbackUrl/udp/subscribe" `
-        -ContentType 'application/json' -Body (@{ port = $udpPort } | ConvertTo-Json) -TimeoutSec 5
-
-    $captureFramesBeforeTone = (Get-Status).captureFrames
+    $statusBeforeTone = Get-Status
+    Write-Host "Before the test tone: captureFrames $($statusBeforeTone.captureFrames), gapFilledFrames $($statusBeforeTone.gapFilledFrames), packets $($statusBeforeTone.packets)."
     $null = Invoke-WebRequest -Method Post -Uri "$pageUrl/tone/start" -TimeoutSec 5
     $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
     $peak = 0
     $packets = 0
     $deadline = (Get-Date).AddSeconds(15)
+    $nextSubscription = Get-Date
     while ($peak -lt $tonePeakThreshold -and (Get-Date) -lt $deadline) {
+        if ((Get-Date) -ge $nextSubscription) {
+            $null = Invoke-WebRequest -Method Post -Uri "$loopbackUrl/udp/subscribe" `
+                -ContentType 'application/json' -Body (@{ port = $udpPort } | ConvertTo-Json) -TimeoutSec 5
+            $nextSubscription = (Get-Date).AddSeconds(2)
+        }
         $packet = $udp.Receive([ref] $remote)
         Assert-AudioPacket $packet
         $packets++
@@ -144,8 +148,8 @@ try {
     $udp.Dispose()
 
     $status = Get-Status
-    Write-Host "After the test tone: captureFrames $($status.captureFrames), packets $($status.packets), udpPacketsSent $($status.udpPacketsSent), senderUnderflows $($status.senderUnderflows), captureMmcssActive $($status.captureMmcssActive)."
-    if ($status.captureFrames -le $captureFramesBeforeTone) {
+    Write-Host "After the test tone: captureFrames $($status.captureFrames), gapFilledFrames $($status.gapFilledFrames), packets $($status.packets), udpPacketsSent $($status.udpPacketsSent), senderUnderflows $($status.senderUnderflows), captureMmcssActive $($status.captureMmcssActive), UDP peak $peak in $packets packets."
+    if ($status.captureFrames -le $statusBeforeTone.captureFrames) {
         throw 'Loopback capture delivered no audio while the test tone played.'
     }
     if ($peak -lt $tonePeakThreshold) {
