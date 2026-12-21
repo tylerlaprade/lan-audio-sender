@@ -38,13 +38,10 @@ namespace LanAudioTest
             int captureBufferMs = ReadIntArgument(args, "--capture-buffer-ms", 10, 5, 100);
             int sendQueueMs = ReadIntArgument(args, "--send-queue-ms", 30, 10, 100);
 
-            using var devices = new MMDeviceEnumerator();
-            using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var hub = new AudioHub();
             var telemetry = new TelemetryStore();
             using var udp = new UdpRoster();
             using var sender = new AudioSender(
-                output,
                 hub,
                 udp,
                 captureBufferMs,
@@ -206,9 +203,12 @@ namespace LanAudioTest
                                         packets = sender.PacketsPublished,
                                         frames = sender.FramesPublished,
                                         captureFrames = sender.CaptureFramesReceived,
+                                        captureRunning = sender.CaptureRunning,
+                                        captureRestarts = sender.CaptureRestarts,
                                         captureFramesConsumed = sender.CaptureFramesConsumed,
                                         gapFilledFrames = sender.GapFilledFrames,
                                         senderUnderflows = sender.SenderUnderflows,
+                                        underflowFilledFrames = sender.UnderflowFilledFrames,
                                         staleScheduleResets = sender.StaleScheduleResets,
                                         staleSchedulePackets = sender.StaleSchedulePackets,
                                         captureQueueMs = sender.CaptureQueueMs,
@@ -253,7 +253,6 @@ namespace LanAudioTest
             Console.WriteLine();
             Console.WriteLine(style.Paint("LAN Audio Sender", Tone.Heading));
             Console.WriteLine(style.Paint("------------------------", Tone.Label));
-            Console.WriteLine($"{style.Paint("Capturing:", Tone.Label)} {output.FriendlyName}");
             Console.WriteLine($"{style.Paint("Format:", Tone.Label)}    48,000 Hz stereo PCM");
             Console.WriteLine($"{style.Paint("Capture:", Tone.Label)}   {captureBufferMs} ms requested WASAPI buffer");
             Console.WriteLine($"{style.Paint("Queue:", Tone.Label)}     {sender.TargetCaptureQueueMs:0} ms send queue");
@@ -623,19 +622,23 @@ namespace LanAudioTest
         private const uint Magic = 0x3154414C; // "LAT1" in little endian
         private const int MaximumScheduleLagMilliseconds = 80;
         private const int LateWakeupMilliseconds = 10;
+        private const int FadeFrames = SampleRate * 2 / 1000;
+        private const int RecoveryFrames = PacketFrames * 3;
         private const double QueueErrorSmoothing = 0.02;
         private const int DriftDeadbandFrames = PacketFrames;
 
-        private readonly LowLatencyLoopbackCapture capture;
+        private readonly int captureBufferMs;
         private readonly AudioHub hub;
         private readonly UdpRoster udp;
-        private readonly AudioEndpointVolume endpointVolume;
         private readonly StereoPcmBuffer captureBuffer =
             new StereoPcmBuffer(SampleRate / 2, Channels);
-        private readonly ManualResetEventSlim packetizerStop =
+        private readonly ManualResetEventSlim senderStop =
             new ManualResetEventSlim(false);
         private readonly int targetCaptureFrames;
         private volatile float endpointGain;
+        private Thread? captureSupervisor;
+        private volatile bool captureRunning;
+        private long captureRestarts;
         private Thread? packetizerThread;
         private uint sequence;
         private long packetsPublished;
@@ -644,6 +647,7 @@ namespace LanAudioTest
         private long captureFramesConsumed;
         private long gapFilledFrames;
         private long senderUnderflows;
+        private long underflowFilledFrames;
         private long staleScheduleResets;
         private long staleSchedulePackets;
         private long packetizerLateWakeups;
@@ -652,7 +656,6 @@ namespace LanAudioTest
         private bool started;
 
         public AudioSender(
-            MMDevice output,
             AudioHub hub,
             UdpRoster udp,
             int captureBufferMs,
@@ -660,19 +663,15 @@ namespace LanAudioTest
         {
             this.hub = hub;
             this.udp = udp;
+            this.captureBufferMs = captureBufferMs;
             targetCaptureFrames = Math.Max(
                 PacketFrames * 2,
                 sendQueueMs * SampleRate / 1000);
-            endpointVolume = output.AudioEndpointVolume;
-            UpdateEndpointGain(endpointVolume.Mute);
-            endpointVolume.OnVolumeNotification += OnVolumeNotification;
-            capture = new LowLatencyLoopbackCapture(output, captureBufferMs)
-            {
-                WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, Channels)
-            };
-            capture.DataAvailable += OnDataAvailable;
-            capture.RecordingStopped += OnRecordingStopped;
         }
+
+        public bool CaptureRunning => captureRunning;
+
+        public long CaptureRestarts => Interlocked.Read(ref captureRestarts);
 
         public long PacketsPublished => Interlocked.Read(ref packetsPublished);
 
@@ -685,6 +684,8 @@ namespace LanAudioTest
         public long GapFilledFrames => Interlocked.Read(ref gapFilledFrames);
 
         public long SenderUnderflows => Interlocked.Read(ref senderUnderflows);
+
+        public long UnderflowFilledFrames => Interlocked.Read(ref underflowFilledFrames);
 
         public long StaleScheduleResets => Interlocked.Read(ref staleScheduleResets);
 
@@ -710,14 +711,19 @@ namespace LanAudioTest
                 return;
             }
 
-            packetizerStop.Reset();
+            senderStop.Reset();
             packetizerThread = new Thread(PacketizerLoop)
             {
                 IsBackground = true,
                 Name = "LAN audio packetizer",
                 Priority = ThreadPriority.AboveNormal
             };
-            capture.StartRecording();
+            captureSupervisor = new Thread(CaptureLoop)
+            {
+                IsBackground = true,
+                Name = "LAN audio capture supervisor"
+            };
+            captureSupervisor.Start();
             packetizerThread.Start();
             started = true;
         }
@@ -729,15 +735,111 @@ namespace LanAudioTest
                 return;
             }
 
-            packetizerStop.Set();
+            senderStop.Set();
             if (packetizerThread != null && !packetizerThread.Join(2000))
             {
                 Console.Error.WriteLine(ConsoleStyle.Error.Paint("Audio packetizer did not stop within two seconds.", Tone.Failure));
             }
             packetizerThread = null;
-            capture.StopRecording();
+            captureSupervisor?.Join();
+            captureSupervisor = null;
             captureBuffer.Clear();
             started = false;
+        }
+
+        private void CaptureLoop()
+        {
+            int retryMs = 250;
+            while (!senderStop.IsSet)
+            {
+                long framesBefore = CaptureFramesReceived;
+                try
+                {
+                    CaptureUntilStopped();
+                }
+                catch (Exception error)
+                {
+                    if (!senderStop.IsSet)
+                    {
+                        Console.Error.WriteLine($"Audio capture failure (0x{error.HResult:X8}): {error}");
+                    }
+                }
+                finally
+                {
+                    captureRunning = false;
+                    captureBuffer.Clear();
+                }
+
+                if (senderStop.IsSet)
+                {
+                    return;
+                }
+                if (CaptureFramesReceived != framesBefore)
+                {
+                    retryMs = 250;
+                }
+                Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Audio capture stopped. Reopening the default output in {retryMs} ms.", Tone.Warning));
+                if (senderStop.Wait(retryMs))
+                {
+                    return;
+                }
+                Interlocked.Increment(ref captureRestarts);
+                retryMs = Math.Min(retryMs * 2, 5000);
+            }
+        }
+
+        private void CaptureUntilStopped()
+        {
+            using var devices = new MMDeviceEnumerator();
+            using var output = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            using var stopped = new ManualResetEvent(false);
+            using var capture = new LowLatencyLoopbackCapture(output, captureBufferMs)
+            {
+                WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, Channels)
+            };
+            var volume = output.AudioEndpointVolume;
+            Exception? failure = null;
+
+            void OnVolumeNotification(AudioVolumeNotificationData data)
+            {
+                UpdateEndpointGain(volume, data.Muted);
+                ConsoleStyle style = ConsoleStyle.Output;
+                Console.WriteLine(
+                    $"{style.Paint("Windows volume:", Tone.Label)} " +
+                    (data.Muted ? style.Paint("muted", Tone.Warning) : $"{data.MasterVolume:P0}"));
+            }
+
+            capture.DataAvailable += OnDataAvailable;
+            capture.RecordingStopped += (_, args) =>
+            {
+                AudioThreadScheduling.ExitProAudioThread();
+                failure = args.Exception;
+                stopped.Set();
+            };
+            volume.OnVolumeNotification += OnVolumeNotification;
+            try
+            {
+                UpdateEndpointGain(volume, volume.Mute);
+                string name = output.FriendlyName;
+                ConsoleStyle style = ConsoleStyle.Output;
+                Console.WriteLine($"{style.Paint("Capturing:", Tone.Label)} {name}");
+                capture.StartRecording();
+                captureRunning = true;
+                if (WaitHandle.WaitAny(new[] { senderStop.WaitHandle, stopped }) == 0)
+                {
+                    capture.StopRecording();
+                    stopped.WaitOne();
+                    return;
+                }
+                if (failure != null)
+                {
+                    Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Audio capture failure (0x{failure.HResult:X8}): {failure}", Tone.Failure));
+                }
+            }
+            finally
+            {
+                volume.OnVolumeNotification -= OnVolumeNotification;
+            }
         }
 
         private void OnDataAvailable(object? sender, WaveInEventArgs args)
@@ -786,11 +888,12 @@ namespace LanAudioTest
             double clockBaseUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long nextPacketTicks = clockBaseTicks;
             bool primed = false;
+            bool refillingAfterUnderflow = false;
             bool hadClients = false;
 
             try
             {
-                while (!packetizerStop.IsSet)
+                while (!senderStop.IsSet)
                 {
                     if (!WaitUntil(nextPacketTicks))
                     {
@@ -815,6 +918,7 @@ namespace LanAudioTest
                             (nowTicks - nextPacketTicks) / packetTicks);
                         captureBuffer.TrimToNewest(targetCaptureFrames);
                         primed = captureBuffer.AvailableFrames >= targetCaptureFrames;
+                        smoothedQueueError = 0;
                         Interlocked.Increment(ref staleScheduleResets);
                         Interlocked.Add(ref staleSchedulePackets, skippedPackets);
                         sequence = unchecked(sequence + (uint)skippedPackets);
@@ -831,6 +935,7 @@ namespace LanAudioTest
                         {
                             captureBuffer.Clear();
                             primed = false;
+                            refillingAfterUnderflow = false;
                         }
                         hadClients = false;
                         nextPacketTicks += packetTicks;
@@ -844,9 +949,12 @@ namespace LanAudioTest
                         hadClients = true;
                     }
 
-                    bool gapFilled = false;
+                    int filledFrames = 0;
                     int availableFrames = captureBuffer.AvailableFrames;
-                    if (!primed && availableFrames >= targetCaptureFrames)
+                    int refillFrames = refillingAfterUnderflow
+                        ? Math.Min(targetCaptureFrames, RecoveryFrames)
+                        : targetCaptureFrames;
+                    if (!primed && availableFrames >= refillFrames)
                     {
                         primed = true;
                         smoothedQueueError = 0;
@@ -862,31 +970,40 @@ namespace LanAudioTest
                             : Math.Sign(smoothedQueueError);
                         int inputFrames = PacketFrames + driftAdjustment;
 
-                        if (!captureBuffer.TryReadResampled(pcm, PacketFrames, inputFrames))
+                        int consumedFrames = captureBuffer.ReadPacket(pcm, PacketFrames, inputFrames);
+                        Interlocked.Add(ref captureFramesConsumed, consumedFrames);
+                        if (consumedFrames < Math.Min(inputFrames, PacketFrames))
                         {
                             primed = false;
+                            refillingAfterUnderflow = true;
                             Interlocked.Increment(ref senderUnderflows);
-                            Array.Clear(pcm, 0, pcm.Length);
-                            gapFilled = true;
+                            filledFrames = PacketFrames - consumedFrames;
+                            FadePacket(pcm, consumedFrames, fadeIn: false);
+                            Array.Clear(pcm, consumedFrames * Channels, filledFrames * Channels);
                         }
-                        else
+                        else if (refillingAfterUnderflow)
                         {
-                            Interlocked.Add(ref captureFramesConsumed, inputFrames);
+                            FadePacket(pcm, PacketFrames, fadeIn: true);
+                            refillingAfterUnderflow = false;
                         }
                     }
                     else
                     {
                         Array.Clear(pcm, 0, pcm.Length);
-                        gapFilled = true;
+                        filledFrames = PacketFrames;
                     }
 
                     double packetEndMs =
                         clockBaseUnixMs +
                         ((nextPacketTicks - clockBaseTicks) * 1000.0 / frequency);
                     PublishPacket(pcm, packetEndMs);
-                    if (gapFilled)
+                    if (filledFrames > 0)
                     {
-                        Interlocked.Add(ref gapFilledFrames, PacketFrames);
+                        Interlocked.Add(ref gapFilledFrames, filledFrames);
+                        if (refillingAfterUnderflow)
+                        {
+                            Interlocked.Add(ref underflowFilledFrames, filledFrames);
+                        }
                     }
 
                     nextPacketTicks += packetTicks;
@@ -903,9 +1020,24 @@ namespace LanAudioTest
             }
         }
 
+        private static void FadePacket(short[] pcm, int frames, bool fadeIn)
+        {
+            int length = Math.Min(FadeFrames, frames);
+            int firstFrame = fadeIn ? 0 : frames - length;
+            for (int frame = 0; frame < length; frame++)
+            {
+                int gain = fadeIn ? frame + 1 : length - frame - 1;
+                int offset = (firstFrame + frame) * Channels;
+                for (int channel = 0; channel < Channels; channel++)
+                {
+                    pcm[offset + channel] = (short)(pcm[offset + channel] * gain / length);
+                }
+            }
+        }
+
         private bool WaitUntil(long targetTicks)
         {
-            while (!packetizerStop.IsSet)
+            while (!senderStop.IsSet)
             {
                 long remainingTicks = targetTicks - Stopwatch.GetTimestamp();
                 if (remainingTicks <= 0)
@@ -920,7 +1052,7 @@ namespace LanAudioTest
                     continue;
                 }
 
-                if (packetizerStop.Wait((int)Math.Floor(remainingMs - 1.0)))
+                if (senderStop.Wait((int)Math.Floor(remainingMs - 1.0)))
                 {
                     return false;
                 }
@@ -954,40 +1086,17 @@ namespace LanAudioTest
             Interlocked.Add(ref framesPublished, PacketFrames);
         }
 
-        private void OnVolumeNotification(AudioVolumeNotificationData data)
-        {
-            UpdateEndpointGain(data.Muted);
-            ConsoleStyle style = ConsoleStyle.Output;
-            Console.WriteLine(
-                $"{style.Paint("Windows volume:", Tone.Label)} " +
-                (data.Muted ? style.Paint("muted", Tone.Warning) : $"{data.MasterVolume:P0}"));
-        }
-
-        private void UpdateEndpointGain(bool muted)
+        private void UpdateEndpointGain(AudioEndpointVolume volume, bool muted)
         {
             endpointGain = muted
                 ? 0.0f
-                : (float)Math.Pow(10.0, endpointVolume.MasterVolumeLevel / 20.0);
-        }
-
-        private static void OnRecordingStopped(object? sender, StoppedEventArgs args)
-        {
-            AudioThreadScheduling.ExitProAudioThread();
-            if (args.Exception != null)
-            {
-                Console.Error.WriteLine(ConsoleStyle.Error.Paint($"Audio capture stopped: {args.Exception.Message}", Tone.Failure));
-            }
+                : (float)Math.Pow(10.0, volume.MasterVolumeLevel / 20.0);
         }
 
         public void Dispose()
         {
             Stop();
-            endpointVolume.OnVolumeNotification -= OnVolumeNotification;
-            capture.DataAvailable -= OnDataAvailable;
-            capture.RecordingStopped -= OnRecordingStopped;
-            capture.Dispose();
-            endpointVolume.Dispose();
-            packetizerStop.Dispose();
+            senderStop.Dispose();
         }
     }
 
@@ -1064,27 +1173,17 @@ namespace LanAudioTest
             }
         }
 
-        public bool TryReadResampled(short[] destination, int outputFrames, int inputFrames)
+        public int ReadPacket(short[] destination, int outputFrames, int inputFrames)
         {
             lock (sync)
             {
-                if (availableFrames < inputFrames)
+                if (availableFrames < inputFrames || inputFrames == outputFrames)
                 {
-                    return false;
-                }
-
-                if (inputFrames == outputFrames)
-                {
-                    for (int frame = 0; frame < outputFrames; frame++)
-                    {
-                        int sourceFrame = (readFrame + frame) % capacityFrames;
-                        Array.Copy(
-                            samples,
-                            sourceFrame * channels,
-                            destination,
-                            frame * channels,
-                            channels);
-                    }
+                    inputFrames = Math.Min(availableFrames, outputFrames);
+                    int contiguous = Math.Min(inputFrames, capacityFrames - readFrame);
+                    Array.Copy(samples, readFrame * channels, destination, 0, contiguous * channels);
+                    Array.Copy(samples, 0, destination, contiguous * channels,
+                        (inputFrames - contiguous) * channels);
                 }
                 else
                 {
@@ -1109,7 +1208,7 @@ namespace LanAudioTest
 
                 readFrame = (readFrame + inputFrames) % capacityFrames;
                 availableFrames -= inputFrames;
-                return true;
+                return inputFrames;
             }
         }
 

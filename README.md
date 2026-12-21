@@ -55,8 +55,12 @@ so edit the launcher to change them. These are deliberately separate settings:
 - `--send-queue-ms` controls how much captured audio protects the packetizer
   from Windows scheduling jitter.
 
-If `senderUnderflows` increases during normal use, raise `--send-queue-ms` in
-5 ms steps. A 40 ms send queue remains the conservative fallback for this PC.
+`senderUnderflows` counts when a primed sender runs short of capture samples.
+It plays any remaining samples and fills the missing part with silence.
+After an underflow, playback resumes once 15 ms of capture is ready (or the
+queue target if it is lower), then the normal drift correction rebuilds the
+queue. `underflowFilledFrames` counts the silence inserted during these events,
+excluding initial priming. Divide by 48 for milliseconds.
 
 `/status` also reports `packetizerLateWakeups` and `packetizerMaxLateMs`, which
 count the times the 5 ms packet clock woke more than 10 ms late, and the .NET
@@ -84,7 +88,11 @@ physical acoustic delay.
 ## Notes
 
 - The Windows window prints the exact playback endpoint it is capturing. Make
-  sure League is playing to that endpoint.
+  sure League is playing to that endpoint. If capture stops unexpectedly or
+  the device is unavailable at sign-in, the sender retries the default playback
+  device after 250 ms, doubling the delay up to 5 seconds. The server and
+  receiver subscriptions stay live. Check `captureRunning` and `captureRestarts`
+  at `/status` for the current capture state and retry count.
 - Windows capture is event-driven and feeds a small drift-corrected ring
   buffer. A dedicated packet clock always emits complete 5 ms packets at
   48 kHz; capture gaps are represented as silence instead of draining and
@@ -92,8 +100,7 @@ physical acoustic delay.
   register with Windows multimedia scheduling while they run.
 - The native receiver binds a UDP port and refreshes `POST /udp/subscribe` with
   JSON such as `{"port": 54321}` every few seconds. Subscriptions expire after
-  10 seconds. UDP uses a bounded skip-to-live queue so slow network sends never
-  block the Windows audio packetizer.
+  10 seconds. The packetizer sends UDP directly using a non-blocking socket.
 - If the packetizer falls more than 80 ms behind its clock, it keeps the newest
   captured audio, resets its schedule, and resumes from there instead of
   sending a stale burst.
@@ -104,8 +111,8 @@ physical acoustic delay.
   alike, whatever folder it starts in.
 - `GET /status` exposes sender-side diagnostics including captured and
   consumed frames, gap-filled frames, capture-queue depth, dropped frames,
-  sender underflows, stale schedule resets and skipped packets, UDP queue drops,
-  UDP packets sent, and UDP send errors.
+  sender underflows and the frames filled during recovery, stale schedule
+  resets and skipped packets, UDP packets sent, and UDP send errors.
   This distinguishes Windows capture trouble from actual network packet loss.
 - The sender is intentionally LAN-only and unencrypted. Stop it when finished,
   and do not expose port 8787 to the public internet.
