@@ -623,7 +623,7 @@ namespace LanAudioTest
         private const int MaximumScheduleLagMilliseconds = 80;
         private const int LateWakeupMilliseconds = 10;
         private const int FadeFrames = SampleRate * 2 / 1000;
-        private const int RecoveryFrames = PacketFrames * 3;
+        private const int RecoveryFrames = PacketFrames * 3; // 15 ms
         private const double QueueErrorSmoothing = 0.02;
         private const int DriftDeadbandFrames = PacketFrames;
 
@@ -825,6 +825,7 @@ namespace LanAudioTest
                 Console.WriteLine($"{style.Paint("Capturing:", Tone.Label)} {name}");
                 capture.StartRecording();
                 captureRunning = true;
+                // Silence is normal on idle loopback devices. Only reopen on an actual stop.
                 if (WaitHandle.WaitAny(new[] { senderStop.WaitHandle, stopped }) == 0)
                 {
                     capture.StopRecording();
@@ -1173,6 +1174,8 @@ namespace LanAudioTest
             }
         }
 
+        // Return the captured frames consumed. If capture is short, copy the
+        // available frames at their natural rate and let the caller fill the tail.
         public int ReadPacket(short[] destination, int outputFrames, int inputFrames)
         {
             lock (sync)
